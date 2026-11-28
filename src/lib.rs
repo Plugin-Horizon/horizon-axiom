@@ -669,6 +669,9 @@ fn release_old_chunk_tickets(host: &mut dyn ServerHost) {
 /// A player left: drop the parts of the state that only they own.
 fn left_player(state: &mut AxiomState, player: u128) {
     state.tunnels.remove(&player);
+    if let Ok(mut m) = CLIENT_PROTOCOLS.lock() {
+        m.remove(&player);
+    }
     state.requests.retain(|op| op.executor() != player);
     state.world.set_no_physical_trigger(player, false);
     state.active.remove(&player);
@@ -1043,6 +1046,14 @@ struct PendingTree {
 
 /// A block state as the core numbers it (the game's numeric state id). See `block_state_from_wire`.
 type StateId = u32;
+
+/// The protocol of each player whose older client the engine translates, kept at their hello (Java: the ViaVersion
+/// protocol `AxiomPaper` stores). Their block state ids are that release's and are mapped through the engine.
+static CLIENT_PROTOCOLS: std::sync::Mutex<BTreeMap<u128, i32>> = std::sync::Mutex::new(BTreeMap::new());
+
+fn client_protocol_of(player: u128) -> Option<i32> {
+    CLIENT_PROTOCOLS.lock().ok()?.get(&player).copied()
+}
 
 /// The game as the core sees it, for one call. Players are UUIDs, dimensions are ids like `minecraft:overworld`.
 struct AxiomHost<'a> {
@@ -1596,9 +1607,15 @@ impl RestrictionsHost for AxiomHost<'_> {
             .protocol_name(protocol)
             .map_or_else(|| protocol.to_string(), str::to_owned)
     }
-    fn map_client_block_registry(&mut self, _player: u128, _protocol: i32) -> Result<(), String> {
-        // TODO(arismoko-api: client_block_registry): no per-release block mapping, so older clients are refused.
-        Err("arismoko has no block mapping for older clients yet".to_owned())
+    fn map_client_block_registry(&mut self, player: u128, protocol: i32) -> Result<(), String> {
+        // Java `ViaVersion`'s block mapping for the client's release: here the engine's own protocol adapter.
+        if self.host.older_client_block_state_count(protocol).is_none() {
+            return Err(format!("no block mapping for protocol {protocol}"));
+        }
+        if let Ok(mut m) = CLIENT_PROTOCOLS.lock() {
+            m.insert(player, protocol);
+        }
+        Ok(())
     }
     fn is_plot_world(&self, _player: u128) -> bool {
         false
@@ -1891,9 +1908,14 @@ impl SetBlockHost for AxiomHost<'_> {
     fn max_chunk_load_distance(&self, _dim: &str) -> i32 {
         self.config.max_chunk_load_distance_for(false)
     }
-    fn block_state_from_wire(&self, _player: u128, wire_id: i32) -> Option<u32> {
-        // The client's ids are the vanilla 26.3 numbering, which `BlockTable` rebuilds. An id the game has no block
-        // for (a mod's) is refused. A state under `disallowed-blocks` reads as void air, as Java's client registry does.
+    fn block_state_from_wire(&self, player: u128, wire_id: i32) -> Option<u32> {
+        // The client's ids are the vanilla 26.3 numbering, which `BlockTable` rebuilds; an older client's are its
+        // release's, mapped to 26.3 through the engine's protocol adapter first. An id the game has no block for (a
+        // mod's) is refused. A state under `disallowed-blocks` reads as void air, as Java's client registry does.
+        let wire_id = match client_protocol_of(player) {
+            Some(protocol) => self.host.older_client_block_state(protocol, wire_id)?,
+            None => wire_id,
+        };
         let id = u32::try_from(wire_id).ok()?;
         let host_state = self.state_to_host(id)?;
         if self
@@ -1919,6 +1941,16 @@ impl SetBlockHost for AxiomHost<'_> {
     }
     fn global_bits(&self) -> u8 {
         BlockTable::get().global_bits()
+    }
+    fn client_protocol(&self, player: u128) -> Option<i32> {
+        client_protocol_of(player)
+    }
+    fn client_global_bits(&self, player: u128) -> u8 {
+        // `Mth.ceillog2` of the client release's block state count, as its global palette is sized.
+        match client_protocol_of(player).and_then(|p| self.host.older_client_block_state_count(p)) {
+            Some(count) => (u32::BITS - count.saturating_sub(1).leading_zeros()) as u8,
+            None => self.global_bits(),
+        }
     }
     fn same_block(&self, a: u32, b: u32) -> bool {
         let table = BlockTable::get();
