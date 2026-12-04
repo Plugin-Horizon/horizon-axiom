@@ -20,6 +20,8 @@ pub enum Call {
     TickFluid(BlockPos),
     TickBlock(BlockPos),
     PlaceEvent(usize),
+    /// `write_runs`: how many runs.
+    Runs(usize),
 }
 
 pub struct FakeHost {
@@ -42,6 +44,10 @@ pub struct FakeHost {
     pub calls: Vec<Call>,
     pub messages: Vec<String>,
     pub kicks: Vec<(u128, String)>,
+    /// When set, `write_runs` writes (the bulk path); otherwise it answers `None` (block by block).
+    pub bulk: bool,
+    /// `buffer_blocks_per_tick`.
+    pub blocks_per_tick: usize,
 }
 
 impl FakeHost {
@@ -66,6 +72,8 @@ impl FakeHost {
             calls: Vec::new(),
             messages: Vec::new(),
             kicks: Vec::new(),
+            bulk: false,
+            blocks_per_tick: super::host::DEFAULT_BUFFER_BLOCKS_PER_TICK,
         }
     }
 
@@ -79,6 +87,26 @@ impl FakeHost {
 }
 
 impl SetBlockHost for FakeHost {
+    fn write_runs(&mut self, dim: &str, palette: &[u32], runs: &[super::host::ColumnRun]) -> Option<u64> {
+        if !self.bulk {
+            return None;
+        }
+        self.calls.push(Call::Runs(runs.len()));
+        let mut changed = 0;
+        for r in runs {
+            let state = palette[r.block as usize];
+            for dy in 0..r.height as i32 {
+                let key = (dim.to_string(), (r.x, r.y + dy, r.z));
+                if self.blocks.insert(key, state) != Some(state) {
+                    changed += 1;
+                }
+            }
+        }
+        Some(changed)
+    }
+    fn buffer_blocks_per_tick(&self) -> usize {
+        self.blocks_per_tick
+    }
     fn player_dimension(&self, _player: u128) -> String {
         self.dim.clone()
     }

@@ -348,7 +348,17 @@ impl RestrictionsState {
         client_available: i32,
     ) -> bool {
         let allowed = self.dispatch_limit(host, player);
+        if self.spend_dispatch_sends(allowed, player, sends, client_available) {
+            true
+        } else {
+            host.kick(player, "You are sending updates too fast!");
+            false
+        }
+    }
 
+    /// The arithmetic of `consume_dispatch_sends` with the player's limit `allowed` given: false when the
+    /// player is over the limit (the caller kicks). The refill of `tick` gives the spent sends back.
+    pub fn spend_dispatch_sends(&mut self, allowed: i32, player: u128, sends: i32, client_available: i32) -> bool {
         let mut current = self
             .dispatch_sends
             .get(&player)
@@ -357,13 +367,7 @@ impl RestrictionsState {
         current = current.wrapping_sub(sends.wrapping_mul(TICK_BUDGET_FACTOR));
         current = current.min(client_available.wrapping_mul(TICK_BUDGET_FACTOR));
         self.dispatch_sends.insert(player, current);
-
-        if current < allowed.wrapping_mul(TICK_BUDGET_FACTOR).wrapping_neg() {
-            host.kick(player, "You are sending updates too fast!");
-            false
-        } else {
-            true
-        }
+        current >= allowed.wrapping_mul(TICK_BUDGET_FACTOR).wrapping_neg()
     }
 
     /// Java `canModifyWorld`: whitelist and blacklist regexes, then the `AxiomModifyWorldEvent` veto.
@@ -603,6 +607,26 @@ fn send_budget_update<H: RestrictionsHost>(host: &mut H, player: u128, add: i32,
     );
 }
 
+/// The block buffer path spends from this state's budget, so `tick` gives the sends back to the client.
+impl crate::horizon_axiom_core::setblock::dispatch::SendBudget for RestrictionsState {
+    fn consume(
+        &mut self,
+        host: &mut dyn crate::horizon_axiom_core::setblock::host::SetBlockHost,
+        player: u128,
+        sends: i64,
+        client_available: i64,
+    ) -> bool {
+        let clamp = |v: i64| v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        let allowed = clamp(host.allowed_dispatch_sends_per_second(player));
+        if self.spend_dispatch_sends(allowed, player, clamp(sends), clamp(client_available)) {
+            true
+        } else {
+            host.kick(player, crate::horizon_axiom_core::setblock::dispatch::TOO_FAST_KICK);
+            false
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::test_host::FakeHost;
@@ -814,6 +838,31 @@ mod tests {
         assert!(!st.consume_dispatch_sends(&mut host, ALICE, 1000, 10));
         assert_eq!(host.kicks.len(), 1);
         assert_eq!(host.kicks[0].1, "You are sending updates too fast!");
+    }
+
+    /// Bug: a block buffer spent from a budget the refill never saw, so the client never got its sends back
+    /// and stayed at "Waiting for server". The sends a buffer spends must come back on the next ticks.
+    #[test]
+    fn block_buffer_sends_come_back_to_the_client() {
+        use crate::horizon_axiom_core::setblock::dispatch::SendBudget;
+        use crate::horizon_axiom_core::setblock::test_support::FakeHost as BlockHost;
+        let mut cfg = Config::default();
+        cfg.block_buffer_rate_limit = 1000; // the block host's `allowed_dispatch_sends_per_second`
+        let mut st = RestrictionsState::new(cfg, vec![], false);
+        let mut host = host_with_use();
+        st.activate(&mut host, ALICE);
+        host.sent.clear();
+
+        let mut blocks = BlockHost::new("minecraft:overworld");
+        assert!(SendBudget::consume(&mut st, &mut blocks, ALICE, 32, 1000));
+        st.tick(&mut host);
+
+        let given_back: i32 = host
+            .sent_on(CHANNEL_UPDATE_AVAILABLE_DISPATCH_SENDS)
+            .iter()
+            .map(|d| Reader::new(d).read_varint().unwrap())
+            .sum();
+        assert_eq!(given_back, 32);
     }
 
     #[test]

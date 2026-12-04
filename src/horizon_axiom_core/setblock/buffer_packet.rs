@@ -5,13 +5,13 @@
 //! Block buffers are applied by [`SetBlockBufferOperation`], which spreads the work across ticks and loads far
 //! chunks asynchronously. Biome buffers are applied at once.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use crate::horizon_axiom_core::buf::{Reader, Writer};
 use crate::horizon_axiom_core::buffer::{pack_pos, unpack_pos, BiomeBuffer, BlockBuffer, BufferError, CompressedBlockEntity, LongArrays};
 
-use super::dispatch::DispatchBudget;
-use super::host::{BlockPos, ChunkLoadState, SetBlockHost};
+use super::dispatch::SendBudget;
+use super::host::{BlockPos, ChunkLoadState, ColumnRun, SetBlockHost};
 use super::integration;
 use super::queue::{OperationQueue, PendingOperation};
 use super::{
@@ -20,6 +20,9 @@ use super::{
 };
 
 pub const BUFFER_TYPE_BLOCKS: u8 = 0;
+/// Ticks a buffer waits for the chunk at the head of its queue to load before it leaves that chunk out. Java waits
+/// for ever; here a chunk the game never loads (a refused ticket) would hold every later paste of the dimension.
+pub const CHUNK_LOAD_TIMEOUT_TICKS: u32 = 600;
 pub const BUFFER_TYPE_BIOMES: u8 = 1;
 
 /// Decoded SetBlockBuffer packet body (after the dimension, the discarded UUID and the type byte).
@@ -58,7 +61,7 @@ pub fn parse_buffer_packet(
 pub fn handle_buffer_packet(
     host: &mut dyn SetBlockHost,
     cfg: &SetBlockConfig,
-    budget: &mut DispatchBudget,
+    budget: &mut dyn SendBudget,
     queue: &mut OperationQueue,
     player: u128,
     r: &mut Reader,
@@ -98,7 +101,7 @@ pub fn handle_buffer_packet(
 fn apply_block_buffer(
     host: &mut dyn SetBlockHost,
     cfg: &SetBlockConfig,
-    budget: &mut DispatchBudget,
+    budget: &mut dyn SendBudget,
     queue: &mut OperationQueue,
     player: u128,
     world_key: &str,
@@ -132,7 +135,7 @@ fn apply_block_buffer(
 fn apply_biome_buffer(
     host: &mut dyn SetBlockHost,
     cfg: &SetBlockConfig,
-    budget: &mut DispatchBudget,
+    budget: &mut dyn SendBudget,
     player: u128,
     world_key: &str,
     biome: &BiomeBuffer,
@@ -203,6 +206,8 @@ pub struct SetBlockBufferOperation {
     futures: VecDeque<(i32, i32, Fut, Vec<(i32, i32, i32)>)>,
     game_master_warning: bool,
     finished: bool,
+    /// Ticks the chunk at the head of `futures` has been loading.
+    head_wait: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,7 +239,16 @@ impl SetBlockBufferOperation {
             let (cx, cy, cz) = unpack_pos(key);
             pending.entry(chunk_key(cx, cz)).or_insert_with(|| (cx, cz, Vec::new())).2.push((cx, cy, cz));
         }
-        Self { executor, buffer, allow_nbt, pending, futures: VecDeque::new(), game_master_warning: false, finished: false }
+        Self {
+            executor,
+            buffer,
+            allow_nbt,
+            pending,
+            futures: VecDeque::new(),
+            game_master_warning: false,
+            finished: false,
+            head_wait: 0,
+        }
     }
 
     /// Lets go of the holds of the chunks still loading, when the operation fails.
@@ -266,8 +280,123 @@ impl SetBlockBufferOperation {
         }
     }
 
-    /// Write every block of one chunk (Java: the body of the `chunkFutures` loop).
-    fn write_chunk(&mut self, host: &mut dyn SetBlockHost, dim: &str, cx: i32, cz: i32, sections: Vec<(i32, i32, i32)>) {
+    /// Write one chunk: in one bulk edit when the host has one, block by block otherwise. Returns the blocks of the
+    /// buffer it visited, for the per-tick budget.
+    fn write_chunk(&mut self, host: &mut dyn SetBlockHost, dim: &str, cx: i32, cz: i32, sections: Vec<(i32, i32, i32)>) -> usize {
+        match self.write_chunk_bulk(host, dim, &sections) {
+            Some(blocks) => blocks,
+            None => self.write_chunk_block_by_block(host, dim, cx, cz, sections),
+        }
+    }
+
+    /// The chunk's blocks as runs up columns in one `write_runs` (AxiomPaper writes the sections directly; the host
+    /// queues the light and sends the chunk whole). `None`, with nothing written, when the host has no bulk write.
+    fn write_chunk_bulk(&mut self, host: &mut dyn SetBlockHost, dim: &str, sections: &[(i32, i32, i32)]) -> Option<usize> {
+        let (min_section, max_section) = host.section_y_range(dim);
+        let mut palette: Vec<u32> = Vec::new();
+        let mut index: HashMap<u32, u32> = HashMap::new();
+        let mut runs: Vec<ColumnRun> = Vec::new();
+        // Positions whose buffer entry carries block entity data: (position, section key, offset, state).
+        let mut with_data: Vec<(BlockPos, i64, i16, u32)> = Vec::new();
+        let mut blocks = 0usize;
+
+        for &(scx, scy, scz) in sections {
+            if scy < min_section || scy > max_section {
+                continue;
+            }
+            let checker = integration::check_section(&mut *host, self.executor, dim, scx, scy, scz);
+            if checker.none_allowed() {
+                continue;
+            }
+            let b = checker.bounds();
+            let (bx0, by0, bz0) = (scx * 16, scy * 16, scz * 16);
+            for z in b.min_z..=b.max_z {
+                for x in b.min_x..=b.max_x {
+                    let mut open: Option<ColumnRun> = None;
+                    for y in b.min_y..=b.max_y {
+                        let state = match self.buffer.get(bx0 + x, by0 + y, bz0 + z) {
+                            Some(state) if checker.allowed(x, y, z) => state,
+                            _ => {
+                                runs.extend(open.take());
+                                continue;
+                            }
+                        };
+                        blocks += 1;
+                        let block = *index.entry(state).or_insert_with(|| {
+                            palette.push(state);
+                            (palette.len() - 1) as u32
+                        });
+                        match open.as_mut() {
+                            Some(run) if run.block == block => run.height += 1,
+                            _ => {
+                                runs.extend(open.take());
+                                open = Some(ColumnRun { x: bx0 + x, z: bz0 + z, y: by0 + y, height: 1, block });
+                            }
+                        }
+                    }
+                    runs.extend(open);
+                }
+            }
+
+            if !self.allow_nbt {
+                continue;
+            }
+            let key = pack_pos(scx, scy, scz);
+            if let Some(map) = self.buffer.block_entities(key) {
+                for &offset in map.keys() {
+                    let o = offset as u16 as i32;
+                    let (x, y, z) = (o & 15, (o >> 4) & 15, (o >> 8) & 15);
+                    let inside = (b.min_x..=b.max_x).contains(&x)
+                        && (b.min_y..=b.max_y).contains(&y)
+                        && (b.min_z..=b.max_z).contains(&z);
+                    if !inside || !checker.allowed(x, y, z) {
+                        continue;
+                    }
+                    let pos: BlockPos = (bx0 + x, by0 + y, bz0 + z);
+                    if let Some(state) = self.buffer.get(pos.0, pos.1, pos.2) {
+                        with_data.push((pos, key, offset, state));
+                    }
+                }
+            }
+        }
+
+        if runs.is_empty() {
+            return Some(blocks);
+        }
+        host.write_runs(dim, &palette, &runs)?;
+
+        // Block entity data of this chunk, loaded in one bulk edit after its blocks are written.
+        let mut entities: Vec<(BlockPos, Vec<u8>)> = Vec::new();
+        for (pos, key, offset, state) in with_data {
+            if !host.has_block_entity(state) || !host.sync_block_entity(dim, pos, state) {
+                continue;
+            }
+            if host.is_game_master_block(dim, pos) && !host.can_use_game_master_blocks(self.executor) {
+                self.game_master_warning = true;
+                continue;
+            }
+            let Some(entity) = self.buffer.block_entities(key).and_then(|map| map.get(&offset)) else { continue };
+            match block_entity_bytes(entity) {
+                Ok(nbt) => entities.push((pos, nbt)),
+                Err(e) => host.log_info(&format!("WARN: skipped block entity at {},{},{}: {e:?}", pos.0, pos.1, pos.2)),
+            }
+        }
+        if !entities.is_empty() {
+            host.load_block_entities(dim, &entities);
+        }
+        Some(blocks)
+    }
+
+    /// Write every block of one chunk (Java: the body of the `chunkFutures` loop). Returns the blocks visited.
+    fn write_chunk_block_by_block(
+        &mut self,
+        host: &mut dyn SetBlockHost,
+        dim: &str,
+        cx: i32,
+        cz: i32,
+        sections: Vec<(i32, i32, i32)>,
+    ) -> usize {
+        let mut visited = 0usize;
         let (min_section, max_section) = host.section_y_range(dim);
         let mut chunk_changed = false;
         let mut light_changed = false;
@@ -293,6 +422,7 @@ impl SetBlockBufferOperation {
                         let pos: BlockPos = (bx0 + x, by0 + y, bz0 + z);
                         // `get` returns None for the buffer's empty state, which is skipped.
                         let Some(state) = self.buffer.get(pos.0, pos.1, pos.2) else { continue };
+                        visited += 1;
                         if had_only_air && host.is_air(state) {
                             continue;
                         }
@@ -355,6 +485,7 @@ impl SetBlockBufferOperation {
         if light_changed {
             host.light_chunk(dim, cx, cz);
         }
+        visited
     }
 }
 
@@ -372,12 +503,31 @@ impl PendingOperation for SetBlockBufferOperation {
             self.start_futures(host, dim);
         }
 
-        // Process in order. A chunk that is still loading stops this tick (Java `return`).
+        // Process in order. A chunk that is still loading stops this tick (Java `return`). Past the tick's block
+        // budget the rest waits for the next tick, so a big paste does not stop the server (Java writes it all at once).
+        let budget = host.buffer_blocks_per_tick().max(1);
+        let mut written = 0usize;
         while let Some((cx, cz, fut, _)) = self.futures.front() {
             let (cx, cz, fut) = (*cx, *cz, *fut);
+            if written >= budget {
+                return Ok(());
+            }
             if fut == Fut::Loading {
                 match host.chunk_load_state(dim, cx, cz) {
-                    ChunkLoadState::Pending => return Ok(()),
+                    ChunkLoadState::Pending => {
+                        self.head_wait += 1;
+                        if self.head_wait <= CHUNK_LOAD_TIMEOUT_TICKS {
+                            return Ok(());
+                        }
+                        host.log_info(&format!(
+                            "WARN: Axiom buffer of {}: chunk {cx},{cz} did not load in {CHUNK_LOAD_TIMEOUT_TICKS} ticks, its blocks are left out",
+                            uuid_string(self.executor)
+                        ));
+                        self.futures.pop_front();
+                        host.release_chunk_load(dim, cx, cz);
+                        self.head_wait = 0;
+                        continue;
+                    }
                     ChunkLoadState::Failed => {
                         self.release_loading(host, dim);
                         return Err(SetBlockError::ChunkLoadFailed { x: cx, z: cz });
@@ -386,10 +536,11 @@ impl PendingOperation for SetBlockBufferOperation {
                 }
             }
             let Some((_, _, _, sections)) = self.futures.pop_front() else { break };
+            self.head_wait = 0;
 
             // A chunk that unloaded while queued is skipped. Java would hold the chunk object.
             if host.is_chunk_loaded(dim, cx, cz) {
-                self.write_chunk(host, dim, cx, cz, sections);
+                written += self.write_chunk(host, dim, cx, cz, sections);
             }
             if fut == Fut::Loading {
                 host.release_chunk_load(dim, cx, cz);
@@ -469,6 +620,109 @@ mod tests {
         op.tick(&mut host, "minecraft:overworld").unwrap();
         assert!(op.is_finished());
         assert_eq!(host.block_state("minecraft:overworld", (1, 2, 3)), 0);
+    }
+
+    /// A buffer: `state` in every listed (chunk x, chunk z) for blocks x 0..16, z 0..16, y 0..`height`.
+    fn columns(chunks: &[(i32, i32)], height: i32, state: u32) -> BlockBuffer {
+        let mut b = BlockBuffer::new(EMPTY, 15);
+        for &(cx, cz) in chunks {
+            for x in 0..16 {
+                for z in 0..16 {
+                    for y in 0..height {
+                        b.set(cx * 16 + x, y, cz * 16 + z, state);
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn bulk_host_gets_the_chunk_as_column_runs() {
+        let mut host = FakeHost::new("minecraft:overworld");
+        host.bulk = true;
+        let mut op = SetBlockBufferOperation::new(1, columns(&[(0, 0)], 16, 5), false);
+        op.tick(&mut host, "minecraft:overworld").unwrap();
+        assert!(op.is_finished());
+        // one run of 16 per column, nothing block by block
+        assert!(host.calls.contains(&Call::Runs(256)));
+        assert!(!host.calls.iter().any(|c| matches!(c, Call::RawSet(..))));
+        assert_eq!(host.block_state("minecraft:overworld", (15, 15, 15)), 5);
+        assert_eq!(host.block_state("minecraft:overworld", (0, 16, 0)), 0);
+    }
+
+    #[test]
+    fn bulk_and_block_by_block_write_the_same_blocks() {
+        let buffer = || {
+            let mut b = BlockBuffer::new(EMPTY, 15);
+            for i in 0..4096 {
+                let (x, y, z) = (i % 16, (i / 16) % 16, i / 256);
+                // stripes, gaps (the empty state is left out) and a second section above
+                let state = [3, 3, 7, 0, 9][(x + 2 * y + 3 * z) as usize % 5];
+                b.set(x, y, z, state);
+                b.set(x, y + 16, z, if (x + z) % 2 == 0 { 4 } else { 0 });
+            }
+            b
+        };
+        let run = |bulk: bool| {
+            let mut host = FakeHost::new("d");
+            host.bulk = bulk;
+            host.set("d", (1, 3, 0), 2); // an existing block where the buffer has a gap stays
+            let mut op = SetBlockBufferOperation::new(1, buffer(), false);
+            op.tick(&mut host, "d").unwrap();
+            assert!(op.is_finished());
+            let mut blocks: Vec<_> = host.blocks.into_iter().filter(|(_, s)| *s != 0).collect();
+            blocks.sort();
+            blocks
+        };
+        assert_eq!(run(true), run(false));
+    }
+
+    #[test]
+    fn region_limits_hold_on_the_bulk_path() {
+        let mut host = FakeHost::new("minecraft:overworld");
+        host.bulk = true;
+        host.region = SectionPermissionChecker::None;
+        let mut op = SetBlockBufferOperation::new(1, columns(&[(0, 0)], 16, 5), false);
+        op.tick(&mut host, "minecraft:overworld").unwrap();
+        assert!(op.is_finished());
+        assert_eq!(host.block_state("minecraft:overworld", (1, 2, 3)), 0);
+        assert!(!host.calls.iter().any(|c| matches!(c, Call::Runs(_))));
+    }
+
+    #[test]
+    fn a_big_buffer_is_spread_over_ticks() {
+        let mut host = FakeHost::new("d");
+        host.bulk = true;
+        host.blocks_per_tick = 4096; // one section a tick
+        let mut op = SetBlockBufferOperation::new(1, columns(&[(0, 0), (1, 0), (2, 0)], 16, 5), false);
+        op.tick(&mut host, "d").unwrap();
+        assert!(!op.is_finished());
+        assert_eq!(host.block_state("d", (0, 0, 0)), 5);
+        assert_eq!(host.block_state("d", (32, 0, 0)), 0);
+        op.tick(&mut host, "d").unwrap();
+        assert!(!op.is_finished());
+        op.tick(&mut host, "d").unwrap();
+        assert!(op.is_finished());
+        assert_eq!(host.block_state("d", (47, 15, 15)), 5);
+    }
+
+    /// Bug: a chunk whose load never finished held the operation, and every later buffer of the dimension
+    /// behind it, for good.
+    #[test]
+    fn a_chunk_that_never_loads_is_left_out_after_the_timeout() {
+        let mut host = FakeHost::new("d");
+        host.bulk = true;
+        host.chunk_states.insert(("d".into(), 0, 0), ChunkLoadState::Pending);
+        let mut op = SetBlockBufferOperation::new(1, columns(&[(0, 0), (1, 0)], 1, 5), false);
+        for _ in 0..CHUNK_LOAD_TIMEOUT_TICKS {
+            op.tick(&mut host, "d").unwrap();
+        }
+        assert!(!op.is_finished());
+        op.tick(&mut host, "d").unwrap();
+        assert!(op.is_finished());
+        assert_eq!(host.block_state("d", (0, 0, 0)), 0);
+        assert_eq!(host.block_state("d", (16, 0, 0)), 5);
     }
 
     #[test]

@@ -22,6 +22,19 @@ pub enum ChunkLoadState {
     Failed,
 }
 
+/// `buffer_blocks_per_tick` of a host that does not say: 64 whole chunk sections.
+pub const DEFAULT_BUFFER_BLOCKS_PER_TICK: usize = 64 * 4096;
+
+/// One run of [`SetBlockHost::write_runs`]: `height` blocks up column `(x, z)` from `y`, palette entry `block`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColumnRun {
+    pub x: i32,
+    pub z: i32,
+    pub y: i32,
+    pub height: u32,
+    pub block: u32,
+}
+
 pub trait SetBlockHost {
     // ---- players and permissions ----
 
@@ -155,6 +168,19 @@ pub trait SetBlockHost {
     fn load_block_entities(&mut self, dim: &str, entries: &[(BlockPos, Vec<u8>)]);
     /// Java `WorldExtension.sendChunk(cx, cz)`: send the chunk data to watching players.
     fn send_chunk(&mut self, dim: &str, cx: i32, cz: i32);
+    /// Bulk write of a chunk's blocks as runs up columns, as AxiomPaper writes a buffer straight into the chunk
+    /// sections: no neighbour is told, light is queued for the chunks, the chunks go to the players whole, and a
+    /// block entity is replaced as `fill ... strict` replaces it. `palette` holds state ids; each run names one by
+    /// index. `None` when the host has no bulk write or refused this one: the operation then writes the chunk block
+    /// by block (`set_block_raw`).
+    fn write_runs(&mut self, _dim: &str, _palette: &[u32], _runs: &[ColumnRun]) -> Option<u64> {
+        None
+    }
+    /// The most blocks a buffer operation writes in one server tick; a larger paste goes on in the next ticks
+    /// instead of stopping the server until it is done. At least one chunk is written per tick.
+    fn buffer_blocks_per_tick(&self) -> usize {
+        DEFAULT_BUFFER_BLOCKS_PER_TICK
+    }
     /// Java `WorldExtension.lightChunk(cx, cz)`.
     fn light_chunk(&mut self, dim: &str, cx: i32, cz: i32);
 

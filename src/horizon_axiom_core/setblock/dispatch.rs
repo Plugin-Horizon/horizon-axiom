@@ -8,6 +8,14 @@ use super::host::SetBlockHost;
 
 pub const TOO_FAST_KICK: &str = "You are sending updates too fast!";
 
+/// Java `consumeDispatchSends`: the budget a block buffer spends. The live one is the restrictions state's, the
+/// budget whose refill goes back to the client as `axiom:update_available_dispatch_sends`. A budget that is spent
+/// but never refilled leaves the client at "Waiting for server" for good.
+pub trait SendBudget {
+    /// Spends `sends` chunk sections. Returns false after kicking the player when the budget is exhausted.
+    fn consume(&mut self, host: &mut dyn SetBlockHost, player: u128, sends: i64, client_available: i64) -> bool;
+}
+
 #[derive(Default)]
 pub struct DispatchBudget {
     available: HashMap<u128, i64>,
@@ -17,10 +25,13 @@ impl DispatchBudget {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
+/// A stand-alone budget without refill, for tests of the buffer path.
+impl SendBudget for DispatchBudget {
     /// Java `consumeDispatchSends(player, sends, clientAvailableDispatchSends)`. Returns false after kicking
     /// the player when the budget is exhausted.
-    pub fn consume(&mut self, host: &mut dyn SetBlockHost, player: u128, sends: i64, client_available: i64) -> bool {
+    fn consume(&mut self, host: &mut dyn SetBlockHost, player: u128, sends: i64, client_available: i64) -> bool {
         let allowed = host.allowed_dispatch_sends_per_second(player);
         let mut current = self.available.get(&player).copied().unwrap_or(allowed * 20);
         current -= sends * 20;
