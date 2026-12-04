@@ -36,17 +36,18 @@ use crate::horizon_axiom_core::restrictions::{
 use crate::horizon_axiom_core::restrictions::disallowed::{is_disallowed, parse_all, Disallowed};
 use crate::horizon_axiom_core::setblock::block_packet::{BlockHit, Hand, handle_set_block};
 use crate::horizon_axiom_core::setblock::buffer_packet::handle_buffer_packet;
-use crate::horizon_axiom_core::setblock::dispatch::DispatchBudget;
 use crate::horizon_axiom_core::setblock::tick_blocks::handle_tick_blocks;
 use crate::horizon_axiom_core::setblock::{
     BlockPos, ChunkLoadState, OperationQueue, SectionPermissionChecker, SetBlockConfig,
     SetBlockHost,
 };
+use crate::horizon_axiom_core::setblock::host::ColumnRun;
 use crate::horizon_axiom_core::world::packets::{set_fly_speed, set_gamemode, set_world_time, teleport};
 use crate::horizon_axiom_core::world::{
     GameMode as CoreGameMode, Location, MarkerEntry, WorldHost, WorldState,
 };
 use crate::block_ids::{BlockTable, RegistryBlock};
+use mod_api::{BlockEdit, BlockRun};
 use mod_api::{
     BlockMetadata, BlockState as HostState, BlockUpdateFlags, Direction, EntityChangeBlockPreEvent, HostBlockStates, MoveFail,
     LoopContext, LevelHost, PlayerMoveCheckEvent, PressurePlateChangeDetailEvent, TripwireTriggerEvent, StateConstraint, VanillaGameEventEvent,
@@ -241,6 +242,9 @@ fn modify_world_final_cancelled(default_cancelled: bool) -> bool {
 /// then `blockChanged`).
 const RAW_WRITE_BITS: u32 = 2 | 16 | 32 | 256 | 512;
 
+/// Set once a refused bulk block edit was logged (the warning is written once per run).
+static BULK_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
+
 /// A random 64-bit value from the std hasher, which is seeded per process.
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
@@ -293,7 +297,6 @@ struct AxiomState {
     active: BTreeSet<u128>,
     tunnels: HashMap<u128, TunnelState>,
     operations: OperationQueue,
-    budget: DispatchBudget,
     requests: Vec<RequestChunksOperation>,
     annotations: AnnotationState,
     blueprints: BlueprintStore,
@@ -320,7 +323,6 @@ impl AxiomState {
             active: BTreeSet::new(),
             tunnels: HashMap::new(),
             operations: OperationQueue::new(),
-            budget: DispatchBudget::new(),
             requests: Vec::new(),
             annotations: AnnotationState::default(),
             blueprints: BlueprintStore::default(),
@@ -972,7 +974,8 @@ fn route(
             handle_buffer_packet(
                 host,
                 &cfg,
-                &mut state.budget,
+                // The restrictions' budget: its refill gives the sends back to the client.
+                &mut state.restrictions,
                 &mut state.operations,
                 player,
                 &mut r,
@@ -2092,6 +2095,30 @@ impl SetBlockHost for AxiomHost<'_> {
         }
     }
     fn send_chunk(&mut self, _dim: &str, _cx: i32, _cz: i32) {}
+    /// The engine's bulk edit (`edit_blocks`, as the WorldEdit port writes): straight into the chunk sections, no
+    /// neighbour told, light queued, the chunks sent whole, block entities replaced as `fill ... strict`. A palette
+    /// state the game has no block for, or a refused edit, leaves the chunk to the block-by-block path.
+    fn write_runs(&mut self, dim: &str, palette: &[u32], runs: &[ColumnRun]) -> Option<u64> {
+        let palette = palette.iter().map(|&s| self.state_to_host(s)).collect::<Option<Vec<HostState>>>()?;
+        let edit = BlockEdit {
+            palette,
+            filters: Vec::new(),
+            runs: runs
+                .iter()
+                .map(|r| BlockRun { x: r.x, z: r.z, y: r.y, height: r.height, surface: None, block: r.block, only: None })
+                .collect(),
+            ..Default::default()
+        };
+        match self.host.edit_blocks(dim, &edit) {
+            Ok(changed) => Some(changed),
+            Err(e) => {
+                if !BULK_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                    log(&format!("WARN bulk block edit refused in {dim} ({e}); writing block by block"));
+                }
+                None
+            }
+        }
+    }
     fn light_chunk(&mut self, dim: &str, cx: i32, cz: i32) {
         self.relight_chunks(dim, &BTreeSet::from([(cx, cz)]));
     }

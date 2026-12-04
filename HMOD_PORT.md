@@ -1,6 +1,17 @@
 # hmod port: axiom
 Parity: 47% now / 54% with our PRs (80/170 items now, 92/170 with our PRs; the PR count is an estimate: 14 of the open items are named in GAPS_UPSTREAM.md, not checked one by one; NOT compiled or tested, written blind)
 
+Paste fix (2026-12-04, 1.002, tested on h_lab)
+- Fixed: "Waiting for server" never ended. A block buffer spent a budget of its own that nothing refilled, while the
+  refill that sends `axiom:update_available_dispatch_sends` read the restrictions' budget, which never went down: the
+  client never got its sends back. The buffer now spends the restrictions' budget (`SendBudget`), as Java's one map.
+- Fixed: a paste stopped the server (about 3 s per million blocks, every block through the full `setBlock`). A chunk is
+  now written as runs up columns in one `edit_blocks` (straight into the sections, light queued, the chunk sent whole:
+  what AxiomPaper and the WorldEdit port do); block by block only where the bulk edit is refused. At most
+  `DEFAULT_BUFFER_BLOCKS_PER_TICK` (64 sections) a tick, the rest in the next ticks.
+- Fixed: a chunk whose load never finished held the paste, and every later paste of the dimension, for good. It is
+  left out after `CHUNK_LOAD_TIMEOUT_TICKS` (600) with a log line.
+
 Round 3 (2026-11-25, engine families, blind, not compiled)
 - The `next-engine` feature is gone (anti-xray is normal code). Build checks: `region_can_break/place`, `region_section`, `can_place_block`/`can_break_block` of the core host traits take `&mut self` (a hook is fired inside `player_can_build_at`); `AxiomHost::build_allowed` is the player's flag and the protection mods' answer. Tick blocks: `update_from_neighbour_shapes` (`&mut self` now), `tick_block`, `tick_fluid` through the level calls. Block ids: exact (`block_state_network_id`), registry sorted by the exact ids, a startup comparison with the derived numbering (`BlockTable::check`), `EXACT_STATES` for id to state. Hooks: `player_move_check` (HookSets: bypass node and flying per tick), `entity_change_block_pre` and `vanilla_game_event` (no-physical-trigger players). Hanging: `set_hanging_turn`, `adjust_item_frame_rotation`, `item_frame_on_y_axis`; `vehicle`/`passengers` reverse-look the indexed uuids. `block_entity_type_of` uses `block_state_block_entity_type`.
 - Open: the entity spawn tree is still refused; pressure plates / tripwires; detached tree facing; wildcard nodes.
