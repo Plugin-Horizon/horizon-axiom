@@ -478,6 +478,15 @@ fn node_name_ok(name: &str) -> bool {
         })
 }
 
+/// The default of a declared node: op level 1 as in plugin.yml, nobody for the region bypass and the limit nodes.
+fn node_default(name: &str) -> NodeDefault {
+    if name == "axiomadmin.bypass_region_checks" || name.starts_with("axiomlimits.") {
+        NodeDefault::Nobody
+    } else {
+        NodeDefault::Level(PermissionLevel::from_level(1))
+    }
+}
+
 fn typed_node(name: &str) -> PermissionNode {
     PermissionNode::new(name, PermissionValueType::Boolean)
 }
@@ -514,8 +523,8 @@ fn refresh_permissions(host: &mut dyn ServerHost) -> Vec<u128> {
             })
             .cloned()
             .collect();
+        let held = with_parents(&own, &no);
         denied.insert(player.uuid(), no);
-        let held = with_parents(&own);
         fresh.insert(player.uuid(), held);
     }
     DENIED.with(|cell| *cell.borrow_mut() = denied);
@@ -534,14 +543,19 @@ fn refresh_permissions(host: &mut dyn ServerHost) -> Vec<u128> {
 /// Bukkit's plugin.yml `children`: a node also holds when one of its wildcard parents holds, so `axiom.default`
 /// gives `axiom.build.place` through `axiom.build.*`. A wildcard cannot be asked (`*` is not a typed node name), so
 /// only the parents the player holds as typed nodes count, and the chain is walked up to the root.
-fn with_parents(own: &BTreeSet<String>) -> BTreeSet<String> {
+/// An explicit denial (`no`) of the node itself, or of an ancestor on the way up, stops the inheritance: in Bukkit the
+/// nearer explicit value wins over a parent's grant.
+fn with_parents(own: &BTreeSet<String>, no: &BTreeSet<String>) -> BTreeSet<String> {
     let mut held = own.clone();
     for permission in ALL_PERMISSIONS.iter().copied() {
-        if held.contains(permission.node()) {
+        if held.contains(permission.node()) || no.contains(permission.node()) {
             continue;
         }
         let mut parent = permission.parent();
         while let Some(ancestor) = parent {
+            if no.contains(ancestor.node()) {
+                break;
+            }
             if own.contains(ancestor.node()) {
                 held.insert(permission.node().to_owned());
                 break;
@@ -577,6 +591,18 @@ fn permission_fallback(_host: &dyn ServerHost, uuid: u128, node: &str) -> bool {
             .get(&uuid)
             .is_some_and(|held| held.contains(node))
     })
+}
+
+/// The answer of `RestrictionsHost::permission_value`: an explicit denial wins over a held (inherited) node, a held
+/// node is Some(true), every other node is undecided (None).
+fn permission_value_of(uuid: u128, node: &str) -> Option<bool> {
+    if permission_denied(uuid, node) {
+        Some(false)
+    } else if PERMS.with(|cell| cell.borrow().get(&uuid).is_some_and(|held| held.contains(node))) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// Whether a permission handler denied `node` explicitly for `uuid` at the last refresh (Bukkit `FALSE`).
@@ -1554,13 +1580,7 @@ impl RestrictionsHost for AxiomHost<'_> {
     fn permission_value(&self, player: u128, node: &str) -> Option<bool> {
         // Explicit deny comes from `permission_query_tristate` at the last refresh (`DENIED`); a held node is
         // Some(true), every other node is undecided (None).
-        if permission_fallback(&*self.host, player, node) {
-            Some(true)
-        } else if permission_denied(player, node) {
-            Some(false)
-        } else {
-            None
-        }
+        permission_value_of(player, node)
     }
     fn is_online(&self, player: u128) -> bool {
         self.player(player).is_some()
@@ -3153,18 +3173,12 @@ impl Hooks for Mod {
     }
 
     fn permission_gather_nodes(&self, event: &mut PermissionGatherNodesEvent<'_>) {
-        // Every node is op-default, as in AxiomPaper's plugin.yml (an undeclared default is op in Bukkit). Two
-        // differences: Bukkit's `axiomadmin.bypass_region_checks` is for nobody and `axiomlimits.*` is unset for
-        // everyone, which a level cannot say, so both take the highest level.
-        let op = PermissionLevel::from_level(1);
+        // Every node is op-default, as in AxiomPaper's plugin.yml (an undeclared default is op in Bukkit), except
+        // `axiomadmin.bypass_region_checks` (default false in Bukkit) and `axiomlimits.*` (unset for everyone): those
+        // are for nobody, operators included, until the permission handler grants them.
         let keys = original_limit_keys();
         for name in declared_nodes(&keys) {
-            let level = if name == "axiomadmin.bypass_region_checks" || name.starts_with("axiomlimits.") {
-                PermissionLevel::from_level(4)
-            } else {
-                op
-            };
-            let _ = event.nodes.add(typed_node(&name), NodeDefault::Level(level));
+            let _ = event.nodes.add(typed_node(&name), node_default(&name));
         }
     }
 
@@ -3409,7 +3423,7 @@ mod tests {
     #[test]
     fn a_default_grant_reaches_its_plugin_yml_children() {
         let own = BTreeSet::from(["axiom.default".to_owned()]);
-        let held = with_parents(&own);
+        let held = with_parents(&own, &BTreeSet::new());
         assert!(held.contains("axiom.use"));
         assert!(held.contains("axiom.build.place"));
         assert!(held.contains("axiom.tool.stamp"));
@@ -3419,9 +3433,43 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_child_denial_beats_the_parent_grant() {
+        let own = BTreeSet::from(["axiom.default".to_owned()]);
+        let no = BTreeSet::from(["axiom.build.place".to_owned()]);
+        let held = with_parents(&own, &no);
+        assert!(!held.contains("axiom.build.place"), "Bukkit: the nearer explicit false wins");
+        assert!(held.contains("axiom.build.section"), "siblings keep the inherited grant");
+        assert!(held.contains("axiom.use"));
+    }
+
+    #[test]
+    fn a_denial_wins_over_an_inherited_grant_in_permission_value() {
+        PERMS.with(|c| {
+            c.borrow_mut()
+                .insert(9, BTreeSet::from(["axiom.build.place".to_owned()]))
+        });
+        DENIED.with(|c| {
+            c.borrow_mut()
+                .insert(9, BTreeSet::from(["axiom.build.place".to_owned()]))
+        });
+        assert!(permission_denied(9, "axiom.build.place"));
+        assert_eq!(permission_value_of(9, "axiom.build.place"), Some(false));
+        PERMS.with(|c| c.borrow_mut().remove(&9));
+        DENIED.with(|c| c.borrow_mut().remove(&9));
+    }
+
+    #[test]
+    fn region_bypass_and_limit_nodes_default_to_nobody() {
+        assert_eq!(node_default("axiomadmin.bypass_region_checks"), NodeDefault::Nobody);
+        assert_eq!(node_default("axiomlimits.vip"), NodeDefault::Nobody);
+        assert_eq!(node_default("axiom.use"), NodeDefault::Level(PermissionLevel::from_level(1)));
+        assert_eq!(node_default("axiom.build.place"), NodeDefault::Level(PermissionLevel::from_level(1)));
+    }
+
+    #[test]
     fn a_child_grant_alone_does_not_grant_its_parent() {
         let own = BTreeSet::from(["axiom.build.place".to_owned()]);
-        let held = with_parents(&own);
+        let held = with_parents(&own, &BTreeSet::new());
         assert!(held.contains("axiom.build.place"));
         assert!(!held.contains("axiom.default"));
         assert!(!held.contains("axiom.use"));
