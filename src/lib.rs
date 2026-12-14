@@ -56,7 +56,7 @@ use mod_api::{
     HostSide, LevelRef, NodeDefault, PermissionGatherNodesEvent, PermissionLevel, PermissionNode,
     PermissionValueType, PlayerLoggedInEvent, PlayerLoggedOutEvent, PlayerRef,
     RegisterCommandsEvent, RegisterConfigsEvent, RegisterNodeCommandsEvent, RunModCommandEvent, ServerAboutToStartEvent,
-    ServerHost, ServerTickEvent, ServerTickPhase, Tag, TriState, Text, TicketController, TicketOwner,
+    LevelTickPreEvent, ServerHost, ServerTickEvent, ServerTickPhase, Tag, TriState, Text, TicketController, TicketOwner,
 };
 use mod_api::{
     IPayloadContext, IPayloadHandler, PayloadBytes, PayloadHandleError, PayloadId, Registrar,
@@ -297,6 +297,9 @@ struct AxiomState {
     active: BTreeSet<u128>,
     tunnels: HashMap<u128, TunnelState>,
     operations: OperationQueue,
+    /// Payloads heard this tick, answered in the level tick of the player's dimension: the engine writes blocks only
+    /// into the level it is ticking, which at the start of the server tick is not the one every player is in.
+    deferred: Vec<(u128, String, Vec<u8>)>,
     requests: Vec<RequestChunksOperation>,
     annotations: AnnotationState,
     blueprints: BlueprintStore,
@@ -323,6 +326,7 @@ impl AxiomState {
             active: BTreeSet::new(),
             tunnels: HashMap::new(),
             operations: OperationQueue::new(),
+            deferred: Vec::new(),
             requests: Vec::new(),
             annotations: AnnotationState::default(),
             blueprints: BlueprintStore::default(),
@@ -663,14 +667,34 @@ fn tick(host: &mut dyn ServerHost) {
                     player,
                     channel,
                     data,
-                } => {
-                    let mut h =
-                        AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
-                    payload_in(&mut h, state, player, &channel, &data);
-                }
+                } => state.deferred.push((player, channel, data)),
             }
         }
         run_ticks(&mut *host, state);
+    });
+}
+
+/// The start of one level's tick pass: the level `dim` is the one in place, so this is where its players' packets are
+/// answered and its block operations run (the engine refuses block writes into any other level). A packet of a player
+/// in another dimension waits for that dimension's pass.
+fn level_tick(host: &mut dyn ServerHost, dim: &str) {
+    with_state(|slot| {
+        let Some(state) = slot.as_mut() else {
+            return;
+        };
+        if state.deferred.is_empty() && state.operations.is_empty() {
+            return;
+        }
+        for (player, channel, data) in std::mem::take(&mut state.deferred) {
+            let mut h = AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
+            if h.dimension_of(player).is_some_and(|here| here != dim) {
+                state.deferred.push((player, channel, data));
+                continue;
+            }
+            payload_in(&mut h, state, player, &channel, &data);
+        }
+        let mut h = AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
+        state.operations.tick_dim(&mut h, dim);
     });
 }
 
@@ -699,6 +723,7 @@ fn release_old_chunk_tickets(host: &mut dyn ServerHost) {
 /// A player left: drop the parts of the state that only they own.
 fn left_player(state: &mut AxiomState, player: u128) {
     state.tunnels.remove(&player);
+    state.deferred.retain(|(uuid, _, _)| *uuid != player);
     HEARD.with(|heard| heard.borrow_mut().retain(|(uuid, _)| *uuid != player));
     if let Ok(mut m) = CLIENT_PROTOCOLS.lock() {
         m.remove(&player);
@@ -759,7 +784,6 @@ fn run_ticks(host: &mut dyn ServerHost, state: &mut AxiomState) {
     state.restrictions.tick(&mut h);
     sync_active(&mut h, state);
     noclip_tick(&mut h, &mut state.noclip);
-    state.operations.tick(&mut h);
     for op in state.requests.iter_mut() {
         op.tick(&mut h);
     }
@@ -3269,6 +3293,13 @@ impl Hooks for Mod {
         queue(Event::Left {
             player: event.player,
         });
+    }
+
+    fn level_tick_pre(&self, host: HostSide, event: &mut LevelTickPreEvent) {
+        let HostSide::Server(host) = host else {
+            return;
+        };
+        level_tick(host, event.level.dimension_id());
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
