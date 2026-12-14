@@ -442,6 +442,8 @@ thread_local! {
     /// Nodes a permission handler denies explicitly (`TriState::False`), per player, as of the last refresh.
     static DENIED: RefCell<HashMap<u128, BTreeSet<String>>> = RefCell::new(HashMap::new());
 }
+/// Whether the first refusal of a protection mod was logged.
+static REGION_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 static PERMISSION_TICKS: AtomicU32 = AtomicU32::new(0);
 /// `(added, removed)` top-level keys of the config file against the shipped default, as read at startup.
 static CONFIG_OUTDATED: Mutex<(usize, usize)> = Mutex::new((0, 0));
@@ -1859,31 +1861,28 @@ impl AxiomHost<'_> {
         world_filters_pass(&self.config, dim) && self.dimension_of(player).as_deref() == Some(dim)
     }
 
-    /// The vanilla "may build" flag (the player's abilities).
-    fn may_build(&self, player: u128) -> bool {
-        self.player(player)
-            .and_then(|p| p.may_build(&*self.host))
-            .unwrap_or(false)
-    }
-
-    /// Whether `player` may `action` (`break` or `place`) the block at `pos` in `dim`: the player's own flag, then what
-    /// the protection mods answer to `player_can_build_at` (land claims, regions, plots). No mod listening is no objection.
+    /// Whether `player` may `action` (`break` or `place`) the block at `pos` in `dim`: what the protection mods answer to
+    /// `player_can_build_at` (land claims, regions, plots). No mod listening is no objection. Java's `Integration` asks
+    /// the region plugins only, never the game mode or the player's own build flag.
     fn build_allowed(&mut self, player: u128, dim: &str, pos: [i32; 3], action: &str) -> bool {
-        self.may_build(player) && self.host.commands().player_can_build_at(player, dim, pos, action).unwrap_or(true)
+        self.host.commands().player_can_build_at(player, dim, pos, action).unwrap_or(true)
     }
 
     /// `Integration.checkSection`: the section is asked in its eight octants, each at its centre block; the octants the
     /// protection mods allow are the allowed boxes.
     fn build_section(&mut self, player: u128, dim: &str, cx: i32, cy: i32, cz: i32) -> SectionPermissionChecker {
         use crate::horizon_axiom_core::setblock::permission::LocalBox;
-        if !self.may_build(player) {
-            return SectionPermissionChecker::from_allowed_boxes(Vec::new());
-        }
         let mut allowed = Vec::new();
         for (ox, oy, oz) in [(0, 0, 0), (8, 0, 0), (0, 8, 0), (8, 8, 0), (0, 0, 8), (8, 0, 8), (0, 8, 8), (8, 8, 8)] {
             let centre = [cx * 16 + ox + 4, cy * 16 + oy + 4, cz * 16 + oz + 4];
-            if self.host.commands().player_can_build_at(player, dim, centre, "place").unwrap_or(true) {
+            let answer = self.host.commands().player_can_build_at(player, dim, centre, "place");
+            if answer.unwrap_or(true) {
                 allowed.push(LocalBox::new(ox, oy, oz, ox + 7, oy + 7, oz + 7));
+            } else if !REGION_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                log(&format!(
+                    "a protection mod refused {player:032x} at {},{},{} in {dim} (player_build_check); logged once",
+                    centre[0], centre[1], centre[2]
+                ));
             }
         }
         if allowed.len() == 8 {
