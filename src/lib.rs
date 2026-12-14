@@ -442,6 +442,8 @@ thread_local! {
     /// Nodes a permission handler denies explicitly (`TriState::False`), per player, as of the last refresh.
     static DENIED: RefCell<HashMap<u128, BTreeSet<String>>> = RefCell::new(HashMap::new());
 }
+/// Whether the first refusal of a protection mod was logged.
+static REGION_REFUSAL_LOGGED: AtomicBool = AtomicBool::new(false);
 static PERMISSION_TICKS: AtomicU32 = AtomicU32::new(0);
 /// `(added, removed)` top-level keys of the config file against the shipped default, as read at startup.
 static CONFIG_OUTDATED: Mutex<(usize, usize)> = Mutex::new((0, 0));
@@ -697,6 +699,7 @@ fn release_old_chunk_tickets(host: &mut dyn ServerHost) {
 /// A player left: drop the parts of the state that only they own.
 fn left_player(state: &mut AxiomState, player: u128) {
     state.tunnels.remove(&player);
+    HEARD.with(|heard| heard.borrow_mut().retain(|(uuid, _)| *uuid != player));
     if let Ok(mut m) = CLIENT_PROTOCOLS.lock() {
         m.remove(&player);
     }
@@ -816,6 +819,8 @@ fn payload_in(
 ) {
     if handshake_channel(channel) {
         log(&format!("heard {channel} from {player:032x} ({} bytes)", data.len()));
+    } else {
+        log_first_heard(player, channel, data.len());
     }
     if channel == CHANNEL_TUNNEL {
         tunnel_buffer(host, state, player, data);
@@ -828,6 +833,20 @@ fn payload_in(
         // AxiomPaper's WrapperPacketListener: a failing handler kicks with the channel and the error.
         log(&format!("WARN {channel} from {player:032x}: {e}"));
         host.kick_player(player, &format!("Error while processing packet {channel}: {e}"));
+    }
+}
+
+thread_local! {
+    /// The `(player, channel)` pairs already logged by `log_first_heard`.
+    static HEARD: RefCell<BTreeSet<(u128, String)>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Logs the first packet of each channel a player sends (once per player and channel, until they leave), so the
+/// log shows which Axiom tools reached the server at all.
+fn log_first_heard(player: u128, channel: &str, bytes: usize) {
+    let first = HEARD.with(|heard| heard.borrow_mut().insert((player, channel.to_owned())));
+    if first {
+        log(&format!("first {channel} from {player:032x} ({bytes} bytes)"));
     }
 }
 
@@ -887,6 +906,7 @@ fn tunnel_packet(host: &mut AxiomHost<'_>, state: &mut AxiomState, player: u128,
         host.kick_player(player, "Axiom: Malformed tunnel packet");
         return;
     };
+    log_first_heard(player, &format!("{id} (tunnel)"), data.len());
     if !SERVERBOUND_CHANNELS.contains(&id.as_str())
         || id == CHANNEL_TUNNEL
         || !served(&host.config, &id)
@@ -1841,31 +1861,28 @@ impl AxiomHost<'_> {
         world_filters_pass(&self.config, dim) && self.dimension_of(player).as_deref() == Some(dim)
     }
 
-    /// The vanilla "may build" flag (the player's abilities).
-    fn may_build(&self, player: u128) -> bool {
-        self.player(player)
-            .and_then(|p| p.may_build(&*self.host))
-            .unwrap_or(false)
-    }
-
-    /// Whether `player` may `action` (`break` or `place`) the block at `pos` in `dim`: the player's own flag, then what
-    /// the protection mods answer to `player_can_build_at` (land claims, regions, plots). No mod listening is no objection.
+    /// Whether `player` may `action` (`break` or `place`) the block at `pos` in `dim`: what the protection mods answer to
+    /// `player_can_build_at` (land claims, regions, plots). No mod listening is no objection. Java's `Integration` asks
+    /// the region plugins only, never the game mode or the player's own build flag.
     fn build_allowed(&mut self, player: u128, dim: &str, pos: [i32; 3], action: &str) -> bool {
-        self.may_build(player) && self.host.commands().player_can_build_at(player, dim, pos, action).unwrap_or(true)
+        self.host.commands().player_can_build_at(player, dim, pos, action).unwrap_or(true)
     }
 
     /// `Integration.checkSection`: the section is asked in its eight octants, each at its centre block; the octants the
     /// protection mods allow are the allowed boxes.
     fn build_section(&mut self, player: u128, dim: &str, cx: i32, cy: i32, cz: i32) -> SectionPermissionChecker {
         use crate::horizon_axiom_core::setblock::permission::LocalBox;
-        if !self.may_build(player) {
-            return SectionPermissionChecker::from_allowed_boxes(Vec::new());
-        }
         let mut allowed = Vec::new();
         for (ox, oy, oz) in [(0, 0, 0), (8, 0, 0), (0, 8, 0), (8, 8, 0), (0, 0, 8), (8, 0, 8), (0, 8, 8), (8, 8, 8)] {
             let centre = [cx * 16 + ox + 4, cy * 16 + oy + 4, cz * 16 + oz + 4];
-            if self.host.commands().player_can_build_at(player, dim, centre, "place").unwrap_or(true) {
+            let answer = self.host.commands().player_can_build_at(player, dim, centre, "place");
+            if answer.unwrap_or(true) {
                 allowed.push(LocalBox::new(ox, oy, oz, ox + 7, oy + 7, oz + 7));
+            } else if !REGION_REFUSAL_LOGGED.swap(true, Ordering::Relaxed) {
+                log(&format!(
+                    "a protection mod refused {player:032x} at {},{},{} in {dim} (player_build_check); logged once",
+                    centre[0], centre[1], centre[2]
+                ));
             }
         }
         if allowed.len() == 8 {
@@ -2699,6 +2716,9 @@ impl RequestHost for AxiomHost<'_> {
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
         self.send_raw(player, channel, &data);
+    }
+    fn request_log(&mut self, text: &str) {
+        log(text);
     }
 }
 
