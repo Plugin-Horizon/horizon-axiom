@@ -48,32 +48,37 @@ impl OperationQueue {
     /// Java `OperationQueue.tick()`. Only the head of each dimension's queue advances; a finished head is
     /// removed and the next one ticks in the same call. A failing operation kicks its executor and is dropped.
     pub fn tick(&mut self, host: &mut dyn SetBlockHost) {
-        for (dim, mut new_list) in std::mem::take(&mut self.new_ops) {
-            self.ops.entry(dim).or_default().append(&mut new_list);
-        }
-
-        let dims: Vec<String> = self.ops.keys().cloned().collect();
+        let dims: Vec<String> = self.new_ops.keys().chain(self.ops.keys()).cloned().collect();
         for dim in dims {
-            let Some(mut list) = self.ops.remove(&dim) else { continue };
-            while let Some(op) = list.front_mut() {
-                match op.tick(host, &dim) {
-                    Ok(()) => {
-                        if op.is_finished() {
-                            list.pop_front();
-                        } else {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        let executor = op.executor();
-                        host.kick(executor, &format!("An error occurred while processing operation: {e}"));
+            self.tick_dim(host, &dim);
+        }
+    }
+
+    /// `tick` for one dimension. The engine writes blocks only into the level it is ticking, so the glue calls this
+    /// from each level's own tick pass.
+    pub fn tick_dim(&mut self, host: &mut dyn SetBlockHost, dim: &str) {
+        if let Some(mut new_list) = self.new_ops.remove(dim) {
+            self.ops.entry(dim.to_string()).or_default().append(&mut new_list);
+        }
+        let Some(mut list) = self.ops.remove(dim) else { return };
+        while let Some(op) = list.front_mut() {
+            match op.tick(host, dim) {
+                Ok(()) => {
+                    if op.is_finished() {
                         list.pop_front();
+                    } else {
+                        break;
                     }
                 }
+                Err(e) => {
+                    let executor = op.executor();
+                    host.kick(executor, &format!("An error occurred while processing operation: {e}"));
+                    list.pop_front();
+                }
             }
-            if !list.is_empty() {
-                self.ops.insert(dim, list);
-            }
+        }
+        if !list.is_empty() {
+            self.ops.insert(dim.to_string(), list);
         }
     }
 
