@@ -34,6 +34,9 @@ pub const PERMISSION_ENTITY_REQUEST_DATA: &str = "axiom.entity.request_data";
 
 /// Maximum number of chunk loads in flight per operation (Java `MAX_CHUNK_FUTURES`).
 pub const MAX_CHUNK_FUTURES: usize = 256;
+/// Ticks (one minute) a chunk request may wait for its chunks. Java waits for ever, but a chunk that never loads
+/// would leave the client's tool waiting with it.
+pub const MAX_REQUEST_TICKS: u32 = 1200;
 /// Entity type of players. Players are never sent (Java `entity instanceof Player` and `canEntityBeManipulated`).
 pub const PLAYER_ENTITY_TYPE: &str = "minecraft:player";
 /// Max length of a resource key string on the wire (Identifier limit).
@@ -118,6 +121,8 @@ pub trait RequestHost {
     fn entity_save_nbt(&mut self, dimension: &str, uuid: u128) -> Option<Nbt>;
     /// Sends one custom payload to a player.
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>);
+    /// Writes one line to the server log (why a request was answered empty, a request that ran out of time).
+    fn request_log(&mut self, _text: &str) {}
 }
 
 /// Errors for malformed requests. The Java side throws in these cases, so the glue should log and drop.
@@ -158,6 +163,20 @@ fn send_chunk_packets(host: &mut impl RequestHost, player: u128, packets: Vec<Ve
     }
 }
 
+/// Empty chunk response, with the reason in the log: a client that gets nothing back waits for ever, and an empty
+/// answer looks like "nothing to edit" to its tool.
+fn send_empty_chunk_response_because(
+    host: &mut impl RequestHost,
+    player: u128,
+    id: i64,
+    reason: &str,
+) {
+    host.request_log(&format!(
+        "chunk request {id} from {player:032x} answered empty: {reason}"
+    ));
+    send_empty_chunk_response(host, player, id);
+}
+
 /// Empty chunk response: id, no block entities, no sections, finished.
 fn send_empty_chunk_response(host: &mut impl RequestHost, player: u128, id: i64) {
     let packets = codec::chunk_response_packets(id, &BTreeMap::new(), &BTreeMap::new(), 0);
@@ -177,23 +196,48 @@ pub fn handle_chunk_request(
     let mut reader = Reader::new(payload);
     let id = reader.read_i64()?;
 
-    if !can_use(host, player, PERMISSION_CHUNK_REQUEST) || host.is_mismatched_data_version(player) {
+    if !can_use(host, player, PERMISSION_CHUNK_REQUEST) {
         // Always answer, so the client does not wait forever.
-        send_empty_chunk_response(host, player, id);
+        send_empty_chunk_response_because(
+            host,
+            player,
+            id,
+            "the player is not active or lacks axiom.chunk.request",
+        );
+        return Ok(None);
+    }
+    if host.is_mismatched_data_version(player) {
+        send_empty_chunk_response_because(
+            host,
+            player,
+            id,
+            "the client runs another protocol than the server",
+        );
         return Ok(None);
     }
     let Some(dimension) = host.player_dimension(player) else {
+        send_empty_chunk_response_because(host, player, id, "the player has no dimension");
         return Ok(None);
     };
     if !host.can_modify_world(player, &dimension) {
-        send_empty_chunk_response(host, player, id);
+        send_empty_chunk_response_because(
+            host,
+            player,
+            id,
+            "Axiom may not modify this world (world filters or veto)",
+        );
         return Ok(None);
     }
 
     // Only the dimension the player is in can be requested.
     let requested_dimension = reader.read_string(MAX_IDENTIFIER_LEN)?;
     if requested_dimension != dimension {
-        send_empty_chunk_response(host, player, id);
+        send_empty_chunk_response_because(
+            host,
+            player,
+            id,
+            &format!("asked for {requested_dimension}, the player is in {dimension}"),
+        );
         return Ok(None);
     }
 
@@ -202,7 +246,12 @@ pub fn handle_chunk_request(
     let max_distance = host.max_chunk_load_distance(&dimension);
 
     if !allow_block_entities && max_distance <= 0 {
-        send_empty_chunk_response(host, player, id);
+        send_empty_chunk_response_because(
+            host,
+            player,
+            id,
+            "no block entity permission and max-chunk-load-distance is 0",
+        );
         return Ok(None);
     }
 
@@ -314,6 +363,7 @@ pub fn handle_chunk_request(
         send_block_entities_in_chunks,
         sending_block_entities,
         sending_sections,
+        age_ticks: 0,
         finished: false,
     }))
 }
@@ -332,6 +382,9 @@ pub struct RequestChunksOperation {
     send_block_entities_in_chunks: bool,
     sending_block_entities: BTreeMap<i64, CompressedBlockEntity>,
     sending_sections: BTreeMap<i64, Option<Box<BlockStates>>>,
+    /// Ticks since the request came in; a request whose chunks never get ready is answered after
+    /// [`MAX_REQUEST_TICKS`] with what was read.
+    age_ticks: u32,
     finished: bool,
 }
 
@@ -362,6 +415,32 @@ impl RequestChunksOperation {
                 let (chunk_x, chunk_z) = unpack_chunk_pos(chunk_key);
                 host.release_chunk(&self.dimension, chunk_x, chunk_z);
             }
+            self.finished = true;
+            return;
+        }
+
+        self.age_ticks = self.age_ticks.saturating_add(1);
+        if self.age_ticks > MAX_REQUEST_TICKS {
+            host.request_log(&format!(
+                "chunk request {} from {:032x} ran out of time: {} chunks in flight, {} not asked for; answering with what was read",
+                self.id,
+                self.player,
+                self.in_flight.len(),
+                self.to_submit.len()
+            ));
+            for chunk_key in self.in_flight.drain(..) {
+                let (chunk_x, chunk_z) = unpack_chunk_pos(chunk_key);
+                host.release_chunk(&self.dimension, chunk_x, chunk_z);
+            }
+            self.to_submit.clear();
+            let global_bits = host.block_state_global_bits();
+            let packets = codec::chunk_response_packets(
+                self.id,
+                &self.sending_block_entities,
+                &self.sending_sections,
+                global_bits,
+            );
+            send_chunk_packets(host, self.player, packets);
             self.finished = true;
             return;
         }
@@ -467,13 +546,23 @@ pub fn handle_entity_request(
     if !can_use(host, player, PERMISSION_ENTITY_REQUEST_DATA)
         || host.is_mismatched_data_version(player)
     {
+        host.request_log(&format!(
+            "entity request {id} from {player:032x} answered empty: not active, no axiom.entity.request_data, or another protocol"
+        ));
         send_entity_response(host, player, id, true, &[]);
         return Ok(());
     }
     let Some(dimension) = host.player_dimension(player) else {
+        host.request_log(&format!(
+            "entity request {id} from {player:032x} answered empty: the player has no dimension"
+        ));
+        send_entity_response(host, player, id, true, &[]);
         return Ok(());
     };
     if !host.can_modify_world(player, &dimension) {
+        host.request_log(&format!(
+            "entity request {id} from {player:032x} answered empty: Axiom may not modify this world"
+        ));
         send_entity_response(host, player, id, true, &[]);
         return Ok(());
     }

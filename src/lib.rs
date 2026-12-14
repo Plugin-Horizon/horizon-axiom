@@ -697,6 +697,7 @@ fn release_old_chunk_tickets(host: &mut dyn ServerHost) {
 /// A player left: drop the parts of the state that only they own.
 fn left_player(state: &mut AxiomState, player: u128) {
     state.tunnels.remove(&player);
+    HEARD.with(|heard| heard.borrow_mut().retain(|(uuid, _)| *uuid != player));
     if let Ok(mut m) = CLIENT_PROTOCOLS.lock() {
         m.remove(&player);
     }
@@ -816,6 +817,8 @@ fn payload_in(
 ) {
     if handshake_channel(channel) {
         log(&format!("heard {channel} from {player:032x} ({} bytes)", data.len()));
+    } else {
+        log_first_heard(player, channel, data.len());
     }
     if channel == CHANNEL_TUNNEL {
         tunnel_buffer(host, state, player, data);
@@ -828,6 +831,20 @@ fn payload_in(
         // AxiomPaper's WrapperPacketListener: a failing handler kicks with the channel and the error.
         log(&format!("WARN {channel} from {player:032x}: {e}"));
         host.kick_player(player, &format!("Error while processing packet {channel}: {e}"));
+    }
+}
+
+thread_local! {
+    /// The `(player, channel)` pairs already logged by `log_first_heard`.
+    static HEARD: RefCell<BTreeSet<(u128, String)>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// Logs the first packet of each channel a player sends (once per player and channel, until they leave), so the
+/// log shows which Axiom tools reached the server at all.
+fn log_first_heard(player: u128, channel: &str, bytes: usize) {
+    let first = HEARD.with(|heard| heard.borrow_mut().insert((player, channel.to_owned())));
+    if first {
+        log(&format!("first {channel} from {player:032x} ({bytes} bytes)"));
     }
 }
 
@@ -887,6 +904,7 @@ fn tunnel_packet(host: &mut AxiomHost<'_>, state: &mut AxiomState, player: u128,
         host.kick_player(player, "Axiom: Malformed tunnel packet");
         return;
     };
+    log_first_heard(player, &format!("{id} (tunnel)"), data.len());
     if !SERVERBOUND_CHANNELS.contains(&id.as_str())
         || id == CHANNEL_TUNNEL
         || !served(&host.config, &id)
@@ -2699,6 +2717,9 @@ impl RequestHost for AxiomHost<'_> {
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
         self.send_raw(player, channel, &data);
+    }
+    fn request_log(&mut self, text: &str) {
+        log(text);
     }
 }
 
