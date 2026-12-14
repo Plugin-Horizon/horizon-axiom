@@ -117,15 +117,33 @@ fn apply_block_buffer(
     }
 
     if !budget.consume(host, player, buffer.section_count() as i64, dispatch_sends) {
+        host.log_info(&format!(
+            "block buffer of {} dropped: over the send budget ({} sections)",
+            uuid_string(player),
+            buffer.section_count()
+        ));
         return Ok(());
     }
     if !can_use_axiom(host, player, PERM_BUILD_SECTION) {
+        host.log_info(&format!(
+            "block buffer of {} dropped: not active or no {PERM_BUILD_SECTION}",
+            uuid_string(player)
+        ));
         return Ok(());
     }
     let dim = host.player_dimension(player);
     if dim != world_key || !can_modify_world(host, player, &dim) {
+        host.log_info(&format!(
+            "block buffer of {} dropped: buffer is for {world_key}, the player is in {dim}, or Axiom may not modify the world",
+            uuid_string(player)
+        ));
         return Ok(());
     }
+    host.log_info(&format!(
+        "block buffer of {} queued: {} sections in {dim}",
+        uuid_string(player),
+        buffer.section_count()
+    ));
 
     let allow_nbt = host.has_axiom_permission(player, PERM_BUILD_NBT);
     queue.add(host, &dim, Box::new(SetBlockBufferOperation::new(player, buffer, allow_nbt)))
@@ -208,6 +226,20 @@ pub struct SetBlockBufferOperation {
     finished: bool,
     /// Ticks the chunk at the head of `futures` has been loading.
     head_wait: u32,
+    /// Counters for the summary line in the log when the operation ends.
+    stats: Stats,
+}
+
+/// What a block buffer did, for one line in the log.
+#[derive(Default)]
+struct Stats {
+    sections: usize,
+    denied_sections: usize,
+    chunks_written: usize,
+    chunks_skipped_unloaded: usize,
+    blocks_visited: usize,
+    blocks_changed: u64,
+    bulk_refused: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +267,9 @@ fn block_entity_bytes(entity: &CompressedBlockEntity) -> Result<Vec<u8>, BufferE
 impl SetBlockBufferOperation {
     pub fn new(executor: u128, buffer: BlockBuffer, allow_nbt: bool) -> Self {
         let mut pending: BTreeMap<i64, (i32, i32, Vec<(i32, i32, i32)>)> = BTreeMap::new();
+        let mut section_total = 0usize;
         for (key, _) in buffer.sections() {
+            section_total += 1;
             let (cx, cy, cz) = unpack_pos(key);
             pending.entry(chunk_key(cx, cz)).or_insert_with(|| (cx, cz, Vec::new())).2.push((cx, cy, cz));
         }
@@ -248,6 +282,7 @@ impl SetBlockBufferOperation {
             game_master_warning: false,
             finished: false,
             head_wait: 0,
+            stats: Stats { sections: section_total, ..Stats::default() },
         }
     }
 
@@ -283,10 +318,13 @@ impl SetBlockBufferOperation {
     /// Write one chunk: in one bulk edit when the host has one, block by block otherwise. Returns the blocks of the
     /// buffer it visited, for the per-tick budget.
     fn write_chunk(&mut self, host: &mut dyn SetBlockHost, dim: &str, cx: i32, cz: i32, sections: Vec<(i32, i32, i32)>) -> usize {
-        match self.write_chunk_bulk(host, dim, &sections) {
+        self.stats.chunks_written += 1;
+        let visited = match self.write_chunk_bulk(host, dim, &sections) {
             Some(blocks) => blocks,
             None => self.write_chunk_block_by_block(host, dim, cx, cz, sections),
-        }
+        };
+        self.stats.blocks_visited += visited;
+        visited
     }
 
     /// The chunk's blocks as runs up columns in one `write_runs` (AxiomPaper writes the sections directly; the host
@@ -306,6 +344,7 @@ impl SetBlockBufferOperation {
             }
             let checker = integration::check_section(&mut *host, self.executor, dim, scx, scy, scz);
             if checker.none_allowed() {
+                self.stats.denied_sections += 1;
                 continue;
             }
             let b = checker.bounds();
@@ -363,7 +402,13 @@ impl SetBlockBufferOperation {
         if runs.is_empty() {
             return Some(blocks);
         }
-        host.write_runs(dim, &palette, &runs)?;
+        match host.write_runs(dim, &palette, &runs) {
+            Some(changed) => self.stats.blocks_changed += changed,
+            None => {
+                self.stats.bulk_refused += 1;
+                return None;
+            }
+        }
 
         // Block entity data of this chunk, loaded in one bulk edit after its blocks are written.
         let mut entities: Vec<(BlockPos, Vec<u8>)> = Vec::new();
@@ -409,6 +454,7 @@ impl SetBlockBufferOperation {
             }
             let checker = integration::check_section(&mut *host, self.executor, dim, scx, scy, scz);
             if checker.none_allowed() {
+                self.stats.denied_sections += 1;
                 continue;
             }
             let bounds = checker.bounds();
@@ -541,6 +587,8 @@ impl PendingOperation for SetBlockBufferOperation {
             // A chunk that unloaded while queued is skipped. Java would hold the chunk object.
             if host.is_chunk_loaded(dim, cx, cz) {
                 written += self.write_chunk(host, dim, cx, cz, sections);
+            } else {
+                self.stats.chunks_skipped_unloaded += 1;
             }
             if fut == Fut::Loading {
                 host.release_chunk_load(dim, cx, cz);
@@ -558,6 +606,18 @@ impl PendingOperation for SetBlockBufferOperation {
                 true,
             );
         }
+        let st = &self.stats;
+        host.log_info(&format!(
+            "block buffer of {} done: {} sections, {} refused by region checks, {} chunks written ({} left out unloaded), {} blocks visited, {} changed, bulk edit refused {} times",
+            uuid_string(self.executor),
+            st.sections,
+            st.denied_sections,
+            st.chunks_written,
+            st.chunks_skipped_unloaded,
+            st.blocks_visited,
+            st.blocks_changed,
+            st.bulk_refused
+        ));
         self.finished = true;
         Ok(())
     }
