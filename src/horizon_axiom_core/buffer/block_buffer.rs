@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use super::paletted::{self, LongArrays, Section};
 use super::{read_i16, section_index, section_key, write_i16, BufferError, CompressedBlockEntity, END_OF_POSITIONS, SECTION_VOLUME};
 use crate::horizon_axiom_core::buf::{Reader, Writer};
+use crate::horizon_axiom_core::fast_hash::{fast_map, FastMap};
 
 /// Largest number of block entities Java accepts per section on load.
 const MAX_BLOCK_ENTITIES_PER_SECTION: i32 = 4096;
@@ -73,10 +74,23 @@ impl BlockBuffer {
 
     /// Every block state replaced by `f` (a client's ids to the server's), the buffer then in the server's
     /// palette width `global_bits`. Java decodes with the player's mapped registry instead; the result is the same.
+    /// `f` is asked once per distinct id (it must answer the same for the same id): an older client's mapping goes
+    /// through the engine's protocol adapter and the block tables, far too costly to repeat for every cell.
     pub fn map_states(&mut self, global_bits: u8, f: impl Fn(u32) -> u32) {
+        let mut mapped: FastMap<u32, u32> = fast_map();
         for section in self.sections.values_mut() {
+            // (runs of one id are the common case: the last answer first)
+            let mut last: Option<(u32, u32)> = None;
             for v in section.iter_mut() {
-                *v = f(*v);
+                let to = match last {
+                    Some((from, to)) if from == *v => to,
+                    _ => {
+                        let to = *mapped.entry(*v).or_insert_with(|| f(*v));
+                        last = Some((*v, to));
+                        to
+                    }
+                };
+                *v = to;
             }
         }
         self.global_bits = global_bits;
@@ -127,6 +141,13 @@ impl BlockBuffer {
     /// All sections as `(section key, dense ids)`. Keys are `section_key` values.
     pub fn sections(&self) -> impl Iterator<Item = (i64, &Section)> {
         self.sections.iter().map(|(&k, v)| (k, &**v))
+    }
+
+    /// The dense ids of one section (`section_key` of any of its blocks, or `pack_pos` of the section), indexed
+    /// `(y << 8) | (z << 4) | x`; the empty state marks a cell without a block. Lets a writer read a whole section
+    /// without a map lookup per block.
+    pub fn section(&self, key: i64) -> Option<&[u32; SECTION_VOLUME]> {
+        self.sections.get(&key).map(|s| &**s)
     }
 
     /// Block state id at a block position, or `None` if the section is absent or the cell is empty.
@@ -207,6 +228,27 @@ mod tests {
         assert_eq!(b.get(0, 0, 0), Some(STONE));
         assert_eq!(b.get(-20, 3, 7), Some(DIRT));
         assert_eq!(b.global_bits, 15);
+    }
+
+    /// Speed: an older client's mapping ran for every cell (4096 per section); it is asked once per distinct id.
+    #[test]
+    fn map_states_asks_once_per_distinct_id() {
+        let mut b = BlockBuffer::new(VOID, 15);
+        for x in 0..16 {
+            for z in 0..16 {
+                b.set(x, 0, z, if (x + z) % 2 == 0 { STONE } else { DIRT });
+            }
+        }
+        b.set(40, 0, 0, STONE);
+        let asked = std::cell::Cell::new(0);
+        b.map_states(15, |v| {
+            asked.set(asked.get() + 1);
+            v + 1
+        });
+        assert_eq!(asked.get(), 3, "VOID, STONE and DIRT, once each");
+        assert_eq!(b.get(0, 0, 0), Some(STONE + 1));
+        assert_eq!(b.get(1, 0, 0), Some(DIRT + 1));
+        assert_eq!(b.get(40, 0, 0), Some(STONE + 1));
     }
 
     #[test]

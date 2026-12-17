@@ -67,6 +67,8 @@ pub struct BlockTable {
     blocks: Vec<Block>,
     by_name: HashMap<String, usize>,
     total: u32,
+    /// The state ids of the air blocks as `base..end` ranges: `is_air` runs for every cell of a chunk read.
+    air: Vec<(u32, u32)>,
 }
 
 impl BlockTable {
@@ -102,7 +104,12 @@ impl BlockTable {
             by_name.insert(block.name.clone(), blocks.len());
             blocks.push(block);
         }
-        BlockTable { blocks, by_name, total: next }
+        let air = blocks
+            .iter()
+            .filter(|b| Self::is_air_block(&b.name))
+            .map(|b| (b.base, b.base + b.count()))
+            .collect();
+        BlockTable { blocks, by_name, total: next, air }
     }
 
     /// The number of states (`Block.BLOCK_STATE_REGISTRY.size()`).
@@ -204,7 +211,7 @@ impl BlockTable {
 
     /// `BlockState.isAir()`.
     pub fn is_air(&self, id: u32) -> bool {
-        self.block_index(id).is_some_and(|i| Self::is_air_block(&self.blocks[i].name))
+        self.air.iter().any(|&(base, end)| (base..end).contains(&id))
     }
 
     /// The state id of the empty-state sentinel of block buffers (`void_air`).

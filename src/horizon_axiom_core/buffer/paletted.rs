@@ -77,6 +77,30 @@ fn storage_len(bits: u8) -> usize {
     SECTION_VOLUME.div_ceil(per_long)
 }
 
+/// Calls `f(index, value)` for the `SECTION_VOLUME` entries of `bits` bits each, in index order: entry `i` is in long
+/// `i / per_long` at shift `(i % per_long) * bits`. One pass over the longs, no division per entry. Stops at the first
+/// error `f` returns.
+fn unpack_each<E>(longs: &[u64], bits: u8, mut f: impl FnMut(usize, u64) -> Result<(), E>) -> Result<(), E> {
+    let bits = bits as u32;
+    let per_long = (64 / bits) as usize;
+    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mut index = 0usize;
+    for &long in longs {
+        let mut word = long;
+        let take = per_long.min(SECTION_VOLUME - index);
+        for _ in 0..take {
+            f(index, word & mask)?;
+            word = word.checked_shr(bits).unwrap_or(0);
+            index += 1;
+        }
+        if index == SECTION_VOLUME {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn unpack(longs: &[u64], bits: u8, index: usize) -> usize {
     let per_long = 64 / bits as usize;
     let shift = (index % per_long) * bits as usize;
@@ -119,20 +143,22 @@ pub(super) fn read_section(r: &mut Reader, global_bits: u8, framing: LongArrays)
             palette.push(read_palette_id(r)?);
         }
         let longs = read_storage(r, storage_len(bits), framing)?;
-        for (i, cell) in out.iter_mut().enumerate() {
-            let index = unpack(&longs, bits, i);
-            *cell = *palette.get(index).ok_or(BufferError::PaletteIndexOutOfRange {
+        unpack_each(&longs, bits, |i, index| {
+            let index = index as usize;
+            out[i] = *palette.get(index).ok_or(BufferError::PaletteIndexOutOfRange {
                 index,
                 len: palette.len(),
             })?;
-        }
+            Ok::<(), BufferError>(())
+        })?;
     } else {
         // Like vanilla, entries above 8 bits always use the global palette bit count.
         check_global_bits(global_bits)?;
         let longs = read_storage(r, storage_len(global_bits), framing)?;
-        for (i, cell) in out.iter_mut().enumerate() {
-            *cell = unpack(&longs, global_bits, i) as u32;
-        }
+        unpack_each(&longs, global_bits, |i, value| {
+            out[i] = value as u32;
+            Ok::<(), BufferError>(())
+        })?;
     }
     Ok(out)
 }
@@ -368,6 +394,25 @@ mod tests {
             let mut w = Writer::new();
             write_section(&mut w, &data, 15).unwrap();
             std::fs::write(std::path::Path::new(&dir).join(format!("{name}.bin")), w.into_bytes()).unwrap();
+        }
+    }
+
+    /// The one-pass unpack reads every entry where the per-entry formula does, for every width (padding bits at the
+    /// top of each long included).
+    #[test]
+    fn unpack_each_matches_the_per_entry_formula() {
+        for bits in 1u8..=32 {
+            let longs: Vec<u64> = (0..storage_len(bits) as u64)
+                .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 7))
+                .collect();
+            let mut seen = 0;
+            unpack_each(&longs, bits, |i, v| {
+                assert_eq!(v as usize, unpack(&longs, bits, i), "bits {bits} entry {i}");
+                seen += 1;
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+            assert_eq!(seen, SECTION_VOLUME, "bits {bits}");
         }
     }
 

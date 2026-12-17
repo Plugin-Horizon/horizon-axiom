@@ -37,24 +37,42 @@ fn blocks(text: &str) -> Vec<Block> {
     out
 }
 
-/// `(added, removed)`: top-level keys of the default that `current` lacks, and keys of `current` the default lacks.
+/// Keys only this port reads (Horizon tuning, not in AxiomPaper's default): optional, never "outdated", kept by the
+/// migration.
+pub const HORIZON_KEYS: [&str; 2] = ["horizon-buffer-sections-per-tick", "horizon-buffer-millis-per-tick"];
+
+/// `(added, removed)`: top-level keys of the default that `current` lacks, and keys of `current` the default lacks
+/// (the Horizon keys are not counted).
 pub fn outdated(default: &str, current: &str) -> (usize, usize) {
     let (d, c) = (blocks(default), blocks(current));
     let added = d.iter().filter(|b| !c.iter().any(|x| x.key == b.key)).count();
-    let removed = c.iter().filter(|b| !d.iter().any(|x| x.key == b.key)).count();
+    let removed = c
+        .iter()
+        .filter(|b| !HORIZON_KEYS.contains(&b.key.as_str()) && !d.iter().any(|x| x.key == b.key))
+        .count();
     (added, removed)
 }
 
-/// The default config in its own order and with its comments, each key carrying the value `current` sets.
+/// The default config in its own order and with its comments, each key carrying the value `current` sets; the
+/// Horizon keys `current` sets follow at the end.
 pub fn migrate(default: &str, current: &str) -> String {
     let c = blocks(current);
+    let d = blocks(default);
     let mut lines: Vec<String> = Vec::new();
-    for block in blocks(default) {
+    let horizon: Vec<&Block> = c
+        .iter()
+        .filter(|b| HORIZON_KEYS.contains(&b.key.as_str()) && !d.iter().any(|x| x.key == b.key))
+        .collect();
+    for block in d {
         lines.extend(block.comments);
         match c.iter().find(|x| x.key == block.key) {
             Some(set) => lines.extend(set.body.iter().cloned()),
             None => lines.extend(block.body),
         }
+    }
+    for block in horizon {
+        lines.extend(block.comments.iter().cloned());
+        lines.extend(block.body.iter().cloned());
     }
     let mut text = lines.join("\n");
     text.push('\n');
@@ -80,6 +98,13 @@ mod tests {
             migrate(DEFAULT, current),
             "# a\nalpha: 5\n\n# b\nbeta: true\n# c\nlimits:\n  vip:\n    rate: 50\n"
         );
+    }
+
+    #[test]
+    fn horizon_keys_are_optional_and_kept() {
+        let current = "alpha: 5\nbeta: true\nlimits:\n  vip:\n    rate: 50\n# Horizon\nhorizon-buffer-millis-per-tick: 8\n";
+        assert_eq!(outdated(DEFAULT, current), (0, 0));
+        assert!(migrate(DEFAULT, current).ends_with("# Horizon\nhorizon-buffer-millis-per-tick: 8\n"));
     }
 
     #[test]

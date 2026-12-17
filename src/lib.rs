@@ -20,6 +20,7 @@ use crate::horizon_axiom_core::constants::{
     CHANNEL_ADD_SERVER_HEIGHTMAP, CHANNEL_TUNNEL, SERVERBOUND_CHANNELS, TUNNEL_BUFFER_FLAG_FIRST,
     TUNNEL_BUFFER_FLAG_LAST, TUNNEL_PACKET_FLAG_ZSTD_COMPRESSED,
 };
+use crate::horizon_axiom_core::fast_hash::{fast_map, FastMap};
 use crate::horizon_axiom_core::custom::{
     self, CustomBlockRegistry, CustomDisplayRegistry, CustomHost, DebugHost,
 };
@@ -183,6 +184,10 @@ struct HookSets {
 }
 
 static HOOK_SETS: Mutex<Option<HookSets>> = Mutex::new(None);
+/// Whether `HookSets::move_bypass` / the no-physical-trigger sets hold anyone. The hooks run for every move check and
+/// game event of every entity (thousands a tick in a bot fight); with the sets empty they answer without the lock.
+static HOOK_MOVE_ANY: AtomicBool = AtomicBool::new(false);
+static HOOK_PHYSICAL_ANY: AtomicBool = AtomicBool::new(false);
 
 fn hook_sets<T>(f: impl FnOnce(&HookSets) -> T) -> T {
     let guard = HOOK_SETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -511,23 +516,25 @@ fn refresh_permissions(host: &mut dyn ServerHost) -> Vec<u128> {
     let keys = limit_keys();
     let nodes = declared_nodes(&keys);
     let online = host.players().server_players();
+    // The typed nodes made once per refresh, not twice per node and player.
+    let typed: Vec<(&String, PermissionNode)> = nodes.iter().map(|n| (n, typed_node(n))).collect();
     let mut fresh: HashMap<u128, BTreeSet<String>> = HashMap::new();
     let mut denied: HashMap<u128, BTreeSet<String>> = HashMap::new();
     for player in online {
-        let own: BTreeSet<String> = nodes
+        let own: BTreeSet<String> = typed
             .iter()
-            .filter(|n| player.permission_bool(host, &typed_node(n)).unwrap_or(false))
-            .cloned()
+            .filter(|(_, node)| player.permission_bool(host, node).unwrap_or(false))
+            .map(|(n, _)| (*n).clone())
             .collect();
-        let no: BTreeSet<String> = nodes
+        let no: BTreeSet<String> = typed
             .iter()
-            .filter(|n| {
+            .filter(|(_, node)| {
                 matches!(
-                    host.permission_query_tristate(&typed_node(n), player.uuid(), &[]),
+                    host.permission_query_tristate(node, player.uuid(), &[]),
                     Ok(TriState::False)
                 )
             })
-            .cloned()
+            .map(|(n, _)| (*n).clone())
             .collect();
         let held = with_parents(&own, &no);
         denied.insert(player.uuid(), no);
@@ -686,16 +693,24 @@ fn level_tick(host: &mut dyn ServerHost, dim: &str) {
             return;
         }
         for (player, channel, data) in std::mem::take(&mut state.deferred) {
-            let mut h = AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
-            if h.dimension_of(player).is_some_and(|here| here != dim) {
+            // (asked before a host is made: a packet of a player in another dimension waits for that one's pass)
+            if player_dimension_id(&*host, player).is_some_and(|here| here != dim) {
                 state.deferred.push((player, channel, data));
                 continue;
             }
+            let mut h = AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
             payload_in(&mut h, state, player, &channel, &data);
         }
         let mut h = AxiomHost::new(&mut *host, state.active.clone(), state.config.clone());
         state.operations.tick_dim(&mut h, dim);
     });
+}
+
+/// The dimension `player` is in, as `AxiomHost::dimension_of` answers it, without making a host.
+fn player_dimension_id(host: &dyn ServerHost, player: u128) -> Option<String> {
+    host.player(player)?
+        .level(host)
+        .map(|l| l.dimension_id().to_string())
 }
 
 /// Releases, once, the tickets of `axiom:chunks` that an earlier run left in the saves: the engine keeps them across
@@ -820,7 +835,13 @@ fn refresh_hook_sets(h: &AxiomHost<'_>, state: &AxiomState) {
             sets.no_physical_entities.insert(player.entity().id());
         }
     }
+    let (moves, physical) = (
+        !sets.move_bypass.is_empty(),
+        !sets.no_physical.is_empty() || !sets.no_physical_entities.is_empty(),
+    );
     *HOOK_SETS.lock().unwrap_or_else(|e| e.into_inner()) = Some(sets);
+    HOOK_MOVE_ANY.store(moves, Ordering::Relaxed);
+    HOOK_PHYSICAL_ANY.store(physical, Ordering::Relaxed);
 }
 
 /// Copies the restrictions' active set into the host and the state, after anything that may have changed it.
@@ -908,11 +929,11 @@ fn tunnel_buffer(host: &mut AxiomHost<'_>, state: &mut AxiomState, player: u128,
         if !last {
             return;
         }
-        let combined: Vec<u8> = tunnel
-            .buffers
-            .iter()
-            .flat_map(|b| b[1..].iter().copied())
-            .collect();
+        // (each buffer without its flag byte, copied as slices: a packet is up to 2 MiB)
+        let mut combined: Vec<u8> = Vec::with_capacity(tunnel.buffers.iter().map(|b| b.len().saturating_sub(1)).sum());
+        for b in &tunnel.buffers {
+            combined.extend_from_slice(&b[1..]);
+        }
         tunnel.buffers.clear();
         combined
     };
@@ -1010,8 +1031,13 @@ fn route(
             .on_set_world_property(host, player, body)
             .map_err(err)?,
         "axiom:request_chunk_data" => {
-            if let Some(op) = request::handle_chunk_request(host, player, body).map_err(err)? {
-                state.requests.push(op);
+            if let Some(mut op) = request::handle_chunk_request(host, player, body).map_err(err)? {
+                // The chunks already loaded are read now and, when that is all of them, answered in this tick, not
+                // at the next tick's start (the same answer, a tick sooner).
+                op.tick(&mut *host);
+                if !op.is_finished() {
+                    state.requests.push(op);
+                }
             }
         }
         "axiom:request_entity_data" => {
@@ -1128,6 +1154,63 @@ fn client_protocol_of(player: u128) -> Option<i32> {
     CLIENT_PROTOCOLS.lock().ok()?.get(&player).copied()
 }
 
+/// What `AxiomHost::new` derives from the config and the game's registries: the entity type filter (it lists every
+/// entity type of the registry) and the parsed `disallowed-blocks`. A host is made several times a tick (one per
+/// packet), so this is kept while those config lists stay the same.
+struct HostPrep {
+    whitelist: Vec<String>,
+    blacklist: Vec<String>,
+    disallowed_blocks: Vec<String>,
+    filter: EntityTypeFilter,
+    disallowed: Vec<Disallowed>,
+    disallowed_tags: Vec<String>,
+}
+
+thread_local! {
+    static HOST_PREP: RefCell<Option<HostPrep>> = const { RefCell::new(None) };
+}
+
+impl HostPrep {
+    /// The filter, the parsed entries and the tag entries for `config`: kept ones when its lists are the ones they
+    /// were made from, else made now (and kept once the registry lists entity types).
+    fn of(host: &dyn ServerHost, config: &AxiomConfig) -> (EntityTypeFilter, Vec<Disallowed>, Vec<String>) {
+        let kept = HOST_PREP.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|p| {
+                    p.whitelist == config.whitelist_entities
+                        && p.blacklist == config.blacklist_entities
+                        && p.disallowed_blocks == config.disallowed_blocks
+                })
+                .map(|p| (p.filter.clone(), p.disallowed.clone(), p.disallowed_tags.clone()))
+        });
+        if let Some(kept) = kept {
+            return kept;
+        }
+        let known: BTreeSet<String> = host
+            .entity_type_keys()
+            .into_iter()
+            .map(|key| key.id(host).to_string())
+            .collect();
+        let filter = EntityTypeFilter::from_config(&config.whitelist_entities, &config.blacklist_entities, &known);
+        let disallowed = parse_all(&config.disallowed_blocks);
+        let disallowed_tags = tag_entries(&config.disallowed_blocks);
+        if !known.is_empty() {
+            HOST_PREP.with(|cell| {
+                *cell.borrow_mut() = Some(HostPrep {
+                    whitelist: config.whitelist_entities.clone(),
+                    blacklist: config.blacklist_entities.clone(),
+                    disallowed_blocks: config.disallowed_blocks.clone(),
+                    filter: filter.clone(),
+                    disallowed: disallowed.clone(),
+                    disallowed_tags: disallowed_tags.clone(),
+                })
+            });
+        }
+        (filter, disallowed, disallowed_tags)
+    }
+}
+
 /// The game as the core sees it, for one call. Players are UUIDs, dimensions are ids like `minecraft:overworld`.
 struct AxiomHost<'a> {
     host: &'a mut dyn ServerHost,
@@ -1176,18 +1259,7 @@ impl<'a> AxiomHost<'a> {
             blocks.into_iter().map(|(_, block)| block).collect()
         });
         verify_block_ids(host);
-        let known: BTreeSet<String> = host
-            .entity_type_keys()
-            .into_iter()
-            .map(|key| key.id(&*host).to_string())
-            .collect();
-        let filter = EntityTypeFilter::from_config(
-            &config.whitelist_entities,
-            &config.blacklist_entities,
-            &known,
-        );
-        let disallowed = parse_all(&config.disallowed_blocks);
-        let disallowed_tags = tag_entries(&config.disallowed_blocks);
+        let (filter, disallowed, disallowed_tags) = HostPrep::of(&*host, &config);
         Self {
             host,
             active,
@@ -1251,13 +1323,19 @@ impl<'a> AxiomHost<'a> {
     }
 
     fn send_raw(&mut self, player: u128, channel: &str, data: &[u8]) {
+        self.send_owned(player, channel, data.to_vec());
+    }
+
+    /// `send_raw` for bytes the caller hands over (no copy: a chunk answer is up to a MiB a packet).
+    fn send_owned(&mut self, player: u128, channel: &str, data: Vec<u8>) {
         let Some(p) = self.player(player) else {
             return;
         };
         let id = PayloadId(channel.to_owned());
-        match p.send_payload(&mut *self.host, &id, PayloadBytes(data.to_vec())) {
+        let len = data.len();
+        match p.send_payload(&mut *self.host, &id, PayloadBytes(data)) {
             Ok(_) if handshake_channel(channel) => {
-                log(&format!("sent {channel} to {player:032x} ({} bytes)", data.len()));
+                log(&format!("sent {channel} to {player:032x} ({len} bytes)"));
             }
             Ok(_) => {}
             Err(e) => log(&format!("cannot send {channel} to {player:032x}: {e:?}")),
@@ -1528,9 +1606,23 @@ impl<'a> AxiomHost<'a> {
         // One call for the whole section, in the `(y << 8) | (z << 4) | x` order the core uses.
         if let Some(blocks) = level.clone().section_blocks(&*self.host, [cx, sy, cz]) {
             if blocks.len() == 4096 {
+                // Each distinct state is numbered once per section (a section holds a handful): the shared cache
+                // and the air test cost more than the rest of the read when asked for all 4096 cells.
+                let mut seen: FastMap<HostState, (StateId, bool)> = fast_map();
+                let mut last: Option<(HostState, StateId, bool)> = None;
                 for (i, state) in blocks.into_iter().enumerate() {
-                    let id = self.state_from_host(state);
-                    only_air &= table.is_air(id);
+                    let (id, air) = match last {
+                        Some((s, id, air)) if s == state => (id, air),
+                        _ => {
+                            let (id, air) = *seen.entry(state).or_insert_with(|| {
+                                let id = self.state_from_host(state);
+                                (id, table.is_air(id))
+                            });
+                            last = Some((state, id, air));
+                            (id, air)
+                        }
+                    };
+                    only_air &= air;
                     states[i] = id;
                 }
                 return if only_air { SectionRead::Empty } else { SectionRead::Blocks(states) };
@@ -1636,7 +1728,7 @@ impl RestrictionsHost for AxiomHost<'_> {
         self.dimension_of(player).unwrap_or_default()
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
-        self.send_raw(player, channel, &data);
+        self.send_owned(player, channel, data);
     }
     fn send_message(&mut self, player: u128, text: &str, color: MessageColor) {
         let colour = match color {
@@ -1866,7 +1958,7 @@ impl WorldHost for AxiomHost<'_> {
             .unwrap_or(false)
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
-        self.send_raw(player, channel, &data);
+        self.send_owned(player, channel, data);
     }
     fn send_warning(&mut self, player: u128, text: &str) {
         self.tell(player, text);
@@ -2182,6 +2274,12 @@ impl SetBlockHost for AxiomHost<'_> {
     }
     fn light_chunk(&mut self, dim: &str, cx: i32, cz: i32) {
         self.relight_chunks(dim, &BTreeSet::from([(cx, cz)]));
+    }
+    fn buffer_blocks_per_tick(&self) -> usize {
+        self.config.buffer_blocks_per_tick()
+    }
+    fn buffer_tick_time(&self) -> Option<std::time::Duration> {
+        self.config.buffer_tick_time()
     }
     fn biome_exists(&self, key: &str) -> bool {
         key.contains(':')
@@ -2706,13 +2804,29 @@ impl RequestHost for AxiomHost<'_> {
         chunk_z: i32,
     ) -> Vec<(i32, i32, i32, Nbt)> {
         let Some(level) = self.level(dimension) else { return Vec::new() };
+        // The section's states in one call (same `(y << 8) | (z << 4) | x` order as the loop below), each distinct
+        // state asked once whether it has a block entity; cell by cell only where the section read is refused.
+        let section = level
+            .clone()
+            .section_blocks(&*self.host, [chunk_x, section_y, chunk_z])
+            .filter(|blocks| blocks.len() == 4096);
+        let mut has: FastMap<HostState, bool> = fast_map();
         let mut found = Vec::new();
         for y in 0..16 {
             for z in 0..16 {
                 for x in 0..16 {
                     let pos = [chunk_x * 16 + x, section_y * 16 + y, chunk_z * 16 + z];
-                    let Some(state) = level.block_state(&*self.host, pos) else { continue };
-                    if !SetBlockHost::has_block_entity(self, self.state_from_host(state)) {
+                    let state = match &section {
+                        Some(blocks) => blocks[((y << 8) | (z << 4) | x) as usize],
+                        None => {
+                            let Some(state) = level.block_state(&*self.host, pos) else { continue };
+                            state
+                        }
+                    };
+                    let with_entity = *has
+                        .entry(state)
+                        .or_insert_with(|| SetBlockHost::has_block_entity(self, self.state_from_host(state)));
+                    if !with_entity {
                         continue;
                     }
                     if let Some(nbt) = self.saved_block_entity(dimension, pos) {
@@ -2739,7 +2853,7 @@ impl RequestHost for AxiomHost<'_> {
         self.saved_entity(dimension, uuid)
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
-        self.send_raw(player, channel, &data);
+        self.send_owned(player, channel, data);
     }
     fn request_log(&mut self, text: &str) {
         log(text);
@@ -2851,7 +2965,7 @@ impl BlueprintHost for AxiomHost<'_> {
         self.kick_player(player, reason);
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
-        self.send_raw(player, channel, &data);
+        self.send_owned(player, channel, data);
     }
     fn online_players(&self) -> Vec<u128> {
         self.online_uuids()
@@ -2904,7 +3018,7 @@ impl AnnotationHost for AxiomHost<'_> {
             .map(|(_, _, data)| data)
     }
     fn send_payload(&mut self, player: u128, channel: &str, data: Vec<u8>) {
-        self.send_raw(player, channel, &data);
+        self.send_owned(player, channel, data);
     }
 }
 
@@ -3311,6 +3425,9 @@ impl Hooks for Mod {
 
     /// `PlayerFailMoveEvent`: the arcball camera moves too quickly and noclip moves through blocks.
     fn player_move_check(&self, _: &dyn LoopContext, event: &mut PlayerMoveCheckEvent<'_>) -> Flow {
+        if !HOOK_MOVE_ANY.load(Ordering::Relaxed) {
+            return Flow::Continue;
+        }
         if hook_sets(|sets| move_check_allows(sets, event.player, event.reason)) {
             Flow::Cancel
         } else {
@@ -3321,6 +3438,9 @@ impl Hooks for Mod {
     /// `NoPhysicalTriggerListener`, `PlayerInteractEvent` with `Action.PHYSICAL`: farmland and turtle eggs a no-trigger
     /// player lands on stay as they are. (Pressure plates and tripwires: `pressure_plate_change_detail` and `tripwire_trigger`, below.)
     fn entity_change_block_pre(&self, _: &mut dyn ServerHost, event: &mut EntityChangeBlockPreEvent<'_>) -> Flow {
+        if !HOOK_PHYSICAL_ANY.load(Ordering::Relaxed) {
+            return Flow::Continue;
+        }
         match event.player {
             Some(player) if hook_sets(|sets| sets.no_physical.contains(&player)) => Flow::Cancel,
             _ => Flow::Continue,
@@ -3330,6 +3450,9 @@ impl Hooks for Mod {
     /// `NoPhysicalTriggerListener`, `PlayerInteractEvent` with `Action.PHYSICAL` on a pressure plate: it stays as it was
     /// while only no-trigger players stand on it (`NoPhysicalTrigger::cancels_plate_entities`).
     fn pressure_plate_change_detail(&self, _: &dyn LevelHost, event: &mut PressurePlateChangeDetailEvent<'_>) -> Flow {
+        if !HOOK_PHYSICAL_ANY.load(Ordering::Relaxed) {
+            return Flow::Continue;
+        }
         if hook_sets(|sets| NoPhysicalTrigger::cancels_plate_entities(event.entities, |e| sets.no_physical_entities.contains(&e))) {
             Flow::Cancel
         } else {
@@ -3339,6 +3462,9 @@ impl Hooks for Mod {
 
     /// The same for a tripwire a no-trigger player walks into.
     fn tripwire_trigger(&self, _: &dyn LevelHost, event: &mut TripwireTriggerEvent<'_>) -> Flow {
+        if !HOOK_PHYSICAL_ANY.load(Ordering::Relaxed) {
+            return Flow::Continue;
+        }
         if hook_sets(|sets| NoPhysicalTrigger::cancels_plate_entities(event.entities, |e| sets.no_physical_entities.contains(&e))) {
             Flow::Cancel
         } else {
@@ -3348,6 +3474,9 @@ impl Hooks for Mod {
 
     /// `NoPhysicalTriggerListener`, `GenericGameEvent`: no game event of a no-trigger player (steps, vibrations).
     fn vanilla_game_event(&self, _: &mut dyn ServerHost, event: &mut VanillaGameEventEvent<'_>) -> Flow {
+        if !HOOK_PHYSICAL_ANY.load(Ordering::Relaxed) {
+            return Flow::Continue;
+        }
         match event.cause {
             Some(entity) if hook_sets(|sets| sets.no_physical_entities.contains(&entity)) => Flow::Cancel,
             _ => Flow::Continue,
