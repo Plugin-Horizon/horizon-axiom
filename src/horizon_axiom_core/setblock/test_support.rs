@@ -48,6 +48,10 @@ pub struct FakeHost {
     pub bulk: bool,
     /// `buffer_blocks_per_tick`.
     pub blocks_per_tick: usize,
+    /// When set, `write_runs` only counts the blocks of the runs and stores nothing (timing benches).
+    pub sink: bool,
+    /// `buffer_tick_time` (none by default, so a slow test machine never splits a test's tick).
+    pub tick_time: Option<std::time::Duration>,
 }
 
 impl FakeHost {
@@ -74,6 +78,8 @@ impl FakeHost {
             kicks: Vec::new(),
             bulk: false,
             blocks_per_tick: super::host::DEFAULT_BUFFER_BLOCKS_PER_TICK,
+            sink: false,
+            tick_time: None,
         }
     }
 
@@ -92,6 +98,9 @@ impl SetBlockHost for FakeHost {
             return None;
         }
         self.calls.push(Call::Runs(runs.len()));
+        if self.sink {
+            return Some(runs.iter().map(|r| u64::from(r.height)).sum());
+        }
         let mut changed = 0;
         for r in runs {
             let state = palette[r.block as usize];
@@ -106,6 +115,9 @@ impl SetBlockHost for FakeHost {
     }
     fn buffer_blocks_per_tick(&self) -> usize {
         self.blocks_per_tick
+    }
+    fn buffer_tick_time(&self) -> Option<std::time::Duration> {
+        self.tick_time
     }
     fn player_dimension(&self, _player: u128) -> String {
         self.dim.clone()

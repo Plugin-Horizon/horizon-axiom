@@ -14,3 +14,7 @@ pub mod blueprint;    // blueprint manifest, upload, request, file IO
 pub mod annotation;   // annotations and markers
 pub mod custom;       // custom blocks/displays API, debug command
 pub mod yaml;         // vendored horizon-yaml: reads the original plugins/AxiomPaper/config.yml
+pub mod fast_hash;    // cheap hasher for the per-block maps of the hot paths
+
+#[cfg(test)]
+mod bench;            // timing benches of the hot paths (ignored tests, run with --release --ignored)

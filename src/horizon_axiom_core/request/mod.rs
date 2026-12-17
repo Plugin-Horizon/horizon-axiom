@@ -5,7 +5,7 @@
 // that the glue ticks until the needed chunks have loaded. The glue implements `RequestHost`.
 // The MarkerNbtRequestPacketListener is marker-specific and is left to the annotation module.
 
-mod codec;
+pub(crate) mod codec;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 

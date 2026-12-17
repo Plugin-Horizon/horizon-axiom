@@ -3,9 +3,12 @@
 //
 // Wire codecs only: no host access in here. Everything is a pure function over values so it can be unit tested.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::HashMap;
 
 use crate::horizon_axiom_core::buf::{Nbt, Writer};
+use crate::horizon_axiom_core::fast_hash::{fast_map, FastMap};
 use crate::horizon_axiom_core::buffer::zstd_compress;
 
 /// Maximum custom payload size used by the Java sender (0x100000).
@@ -107,13 +110,25 @@ pub fn compress_block_entity(nbt: &Nbt) -> Option<CompressedBlockEntity> {
 /// The palette order is first-seen order. The client accepts any valid palette, so this does not have
 /// to match the server's own container layout.
 pub fn encode_block_states(w: &mut Writer, states: &BlockStates, global_bits: u8) {
+    // One pass: the palette in first-seen order and each cell's palette index, the last state's index reused (runs
+    // of one state are the common case) and the rest found in a cheap map.
     let mut palette: Vec<u32> = Vec::new();
-    let mut index_of: HashMap<u32, u32> = HashMap::new();
+    let mut index_of: FastMap<u32, u32> = fast_map();
+    let mut indices: Vec<u32> = Vec::with_capacity(SECTION_VOLUME);
+    let mut last: Option<(u32, u32)> = None;
     for &state in states.iter() {
-        if !index_of.contains_key(&state) {
-            index_of.insert(state, palette.len() as u32);
-            palette.push(state);
-        }
+        let index = match last {
+            Some((seen, index)) if seen == state => index,
+            _ => {
+                let index = *index_of.entry(state).or_insert_with(|| {
+                    palette.push(state);
+                    (palette.len() - 1) as u32
+                });
+                last = Some((state, index));
+                index
+            }
+        };
+        indices.push(index);
     }
 
     if palette.len() == 1 {
@@ -124,23 +139,57 @@ pub fn encode_block_states(w: &mut Writer, states: &BlockStates, global_bits: u8
     }
 
     let needed = bits_for(palette.len());
-    let (bits, values): (u32, Vec<u32>) = if needed <= MIN_PALETTE_BITS {
+    let (bits, values): (u32, &[u32]) = if needed <= MIN_PALETTE_BITS {
         write_palette(w, MIN_PALETTE_BITS, &palette);
-        (
-            MIN_PALETTE_BITS,
-            states.iter().map(|s| index_of[s]).collect(),
-        )
+        (MIN_PALETTE_BITS, &indices)
     } else if needed <= MAX_PALETTE_BITS {
         write_palette(w, needed, &palette);
-        (needed, states.iter().map(|s| index_of[s]).collect())
+        (needed, &indices)
     } else {
         // Global palette: raw state ids, no palette section.
         debug_assert!(global_bits as u32 >= bits_for(palette.len()));
         w.write_bytes(&[global_bits]);
-        (global_bits as u32, states.to_vec())
+        (global_bits as u32, &states[..])
     };
 
     // Packed storage: values per long = 64 / bits, a value never spans two longs.
+    let per_long = (64 / bits) as usize;
+    for group in values.chunks(per_long) {
+        let mut long = 0u64;
+        for (slot, value) in group.iter().enumerate() {
+            long |= (*value as u64) << (slot as u32 * bits);
+        }
+        w.write_i64(long as i64);
+    }
+}
+
+/// The encoder as first written (two map lookups per cell), kept to check the fast one against.
+#[cfg(test)]
+fn encode_block_states_reference(w: &mut Writer, states: &BlockStates, global_bits: u8) {
+    let mut palette: Vec<u32> = Vec::new();
+    let mut index_of: HashMap<u32, u32> = HashMap::new();
+    for &state in states.iter() {
+        if !index_of.contains_key(&state) {
+            index_of.insert(state, palette.len() as u32);
+            palette.push(state);
+        }
+    }
+    if palette.len() == 1 {
+        w.write_bytes(&[0]);
+        w.write_varint(palette[0] as i32);
+        return;
+    }
+    let needed = bits_for(palette.len());
+    let (bits, values): (u32, Vec<u32>) = if needed <= MIN_PALETTE_BITS {
+        write_palette(w, MIN_PALETTE_BITS, &palette);
+        (MIN_PALETTE_BITS, states.iter().map(|s| index_of[s]).collect())
+    } else if needed <= MAX_PALETTE_BITS {
+        write_palette(w, needed, &palette);
+        (needed, states.iter().map(|s| index_of[s]).collect())
+    } else {
+        w.write_bytes(&[global_bits]);
+        (global_bits as u32, states.to_vec())
+    };
     let per_long = (64 / bits) as usize;
     let mut longs = vec![0u64; SECTION_VOLUME.div_ceil(per_long)];
     for (index, value) in values.iter().enumerate() {
@@ -308,6 +357,31 @@ pub fn entity_response_bytes(id: i64, finished: bool, entries: &[(u128, Nbt)]) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one-pass encoder writes the same bytes as the first one, for every palette layout.
+    #[test]
+    fn encode_block_states_matches_the_reference() {
+        let cases: Vec<fn(usize) -> u32> = vec![
+            |_| 7,
+            |i| (i % 3) as u32 * 100,
+            |i| 100 + (i % 17) as u32,
+            |i| (i % 255) as u32,
+            |i| ((i * 7919) % 256) as u32,
+            |i| 1000 + (i % 300) as u32,
+            |i| (i * 7 % 20000) as u32,
+            |i| if (i / 64) % 2 == 0 { 5 } else { 9 + (i % 2) as u32 },
+        ];
+        for (n, f) in cases.into_iter().enumerate() {
+            let mut states: BlockStates = [0; SECTION_VOLUME];
+            for (i, s) in states.iter_mut().enumerate() {
+                *s = f(i);
+            }
+            let (mut fast, mut reference) = (Writer::new(), Writer::new());
+            encode_block_states(&mut fast, &states, 15);
+            encode_block_states_reference(&mut reference, &states, 15);
+            assert_eq!(fast.into_bytes(), reference.into_bytes(), "case {n}");
+        }
+    }
 
     #[test]
     fn min_position_matches_java_literal() {

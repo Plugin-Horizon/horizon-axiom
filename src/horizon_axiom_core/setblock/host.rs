@@ -22,8 +22,15 @@ pub enum ChunkLoadState {
     Failed,
 }
 
-/// `buffer_blocks_per_tick` of a host that does not say: 64 whole chunk sections.
-pub const DEFAULT_BUFFER_BLOCKS_PER_TICK: usize = 64 * 4096;
+/// `buffer_blocks_per_tick` of a host that does not say: 256 whole chunk sections a tick and dimension, shared by
+/// every buffer of the tick. The client's default rate limit (1024 sections a second) sends about 51 a tick, so a
+/// paste is written as fast as it arrives and a burst is worked off within a few ticks; the time limit below keeps
+/// a tick of slow sections (many block entities, a slow world) short.
+pub const DEFAULT_BUFFER_SECTIONS_PER_TICK: usize = 256;
+pub const DEFAULT_BUFFER_BLOCKS_PER_TICK: usize = DEFAULT_BUFFER_SECTIONS_PER_TICK * 4096;
+/// `buffer_tick_time` of a host that does not say: block buffers stop writing for the tick after 15 ms (a tick is
+/// 50 ms), at least one chunk a tick.
+pub const DEFAULT_BUFFER_MILLIS_PER_TICK: u64 = 15;
 
 /// One run of [`SetBlockHost::write_runs`]: `height` blocks up column `(x, z)` from `y`, palette entry `block`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,10 +183,16 @@ pub trait SetBlockHost {
     fn write_runs(&mut self, _dim: &str, _palette: &[u32], _runs: &[ColumnRun]) -> Option<u64> {
         None
     }
-    /// The most blocks a buffer operation writes in one server tick; a larger paste goes on in the next ticks
-    /// instead of stopping the server until it is done. At least one chunk is written per tick.
+    /// The most blocks the buffer operations of one dimension write in one server tick, all buffers of the tick
+    /// together; a larger paste goes on in the next ticks instead of stopping the server until it is done. At least
+    /// one chunk is written per tick.
     fn buffer_blocks_per_tick(&self) -> usize {
         DEFAULT_BUFFER_BLOCKS_PER_TICK
+    }
+    /// The longest block buffers of one dimension write in one tick, `None` for no time limit. The chunk that
+    /// crosses it is finished; at least one chunk is written per tick.
+    fn buffer_tick_time(&self) -> Option<std::time::Duration> {
+        Some(std::time::Duration::from_millis(DEFAULT_BUFFER_MILLIS_PER_TICK))
     }
     /// Java `WorldExtension.lightChunk(cx, cz)`.
     fn light_chunk(&mut self, dim: &str, cx: i32, cz: i32);

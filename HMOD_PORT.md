@@ -1,6 +1,26 @@
 # hmod port: axiom
 Parity: 47% now / 54% with our PRs (80/170 items now, 92/170 with our PRs; the PR count is an estimate: 14 of the open items are named in GAPS_UPSTREAM.md, not checked one by one; NOT compiled or tested, written blind)
 
+Speed round (2026-12-17, 1.2.6; core tests and benches run, not yet measured in game)
+- Faster, same results (core benches, release, best of 3, the host's own block write left out):
+  block buffer apply 47-55 -> 5-7 ns a block (a 16M-block paste: 787 -> 90 ms of the mod's own work); the bulk path
+  reads each section's cells directly instead of a map lookup per block, and finds palette entries through the last
+  state and a cheap hasher (`fast_hash`). Buffer decode 4.2-6.7 -> 1.4-3.3 ns a block (one pass over the longs, no
+  division per cell). Chunk data answer encode 43 -> 4.3 ns a block (one pass, palette order unchanged; checked
+  against the old encoder byte for byte). An older client's state mapping runs once per distinct id, not per cell.
+- Glue (compiled with the SDK, measured only in game): a chunk read numbers each distinct state once per section and
+  reads a section's block entity candidates in one `section_blocks` call (was 4096 `block_state` calls); a chunk
+  request whose chunks are loaded is answered in the tick it arrives; the entity type filter and the parsed
+  `disallowed-blocks` are kept between hosts (a host is made per packet); the no-physical-trigger and noclip hooks
+  return at once while nobody uses them; chunk answers are sent without a copy; split tunnel packets are joined as
+  slices; the permission refresh makes its typed nodes once.
+- Tick guard: block buffers of one dimension share one budget per tick (before, each buffer had its own, so many
+  buffers in one tick were all written in it): `horizon-buffer-sections-per-tick` (default 256 sections, was 64 per
+  buffer) and `horizon-buffer-millis-per-tick` (default 15 ms, below 0 = no limit). The first chunk of a tick is
+  always written. Both keys are Horizon's own: optional in config.yml (or the TOML), never reported as outdated, kept
+  by `/axiompapermigrateconfig`. The client's default rate limit sends about 51 sections a tick, so a paste is written
+  as it arrives; a burst is worked off within a few ticks.
+
 Paste fix (2026-12-04, 1.002, tested on h_lab)
 - Fixed: "Waiting for server" never ended. A block buffer spent a budget of its own that nothing refilled, while the
   refill that sends `axiom:update_available_dispatch_sends` read the restrictions' budget, which never went down: the

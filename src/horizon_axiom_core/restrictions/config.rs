@@ -81,6 +81,12 @@ pub struct Config {
     pub limits: BTreeMap<String, LimitOverride>,
     /// Not present in config.yml; Java reads it with getInt() and default 0.
     pub max_block_buffer_packet_size: i32,
+    /// Horizon only (not in AxiomPaper's config.yml): chunk sections the block buffers of one dimension write per
+    /// tick, all buffers of the tick together. 0 or less = the default, 256.
+    pub horizon_buffer_sections_per_tick: i32,
+    /// Horizon only: milliseconds the block buffers of one dimension may write per tick (the chunk that crosses it
+    /// is finished, at least one chunk a tick). 0 = the default, 15; less than 0 = no time limit.
+    pub horizon_buffer_millis_per_tick: i32,
 }
 
 impl Default for Config {
@@ -118,6 +124,8 @@ impl Default for Config {
             log_core_protect_changes: true,
             limits,
             max_block_buffer_packet_size: 0,
+            horizon_buffer_sections_per_tick: 0,
+            horizon_buffer_millis_per_tick: 0,
         }
     }
 }
@@ -166,6 +174,15 @@ impl Config {
         keys.list("disallowed-blocks", &mut c.disallowed_blocks);
         keys.int("infinite-reach-limit", &mut c.infinite_reach_limit);
         keys.bool("log-core-protect-changes", &mut c.log_core_protect_changes);
+        // Horizon's own optional keys: read when present, not among the original's keys (`read`).
+        for (path, into) in [
+            ("horizon-buffer-sections-per-tick", &mut c.horizon_buffer_sections_per_tick),
+            ("horizon-buffer-millis-per-tick", &mut c.horizon_buffer_millis_per_tick),
+        ] {
+            if let Some(v) = root.path(path).and_then(int_of) {
+                *into = v;
+            }
+        }
 
         // Every entry of `limits` is an override; a missing `limits` means none (not the `example` default).
         c.limits = BTreeMap::new();
@@ -226,6 +243,25 @@ impl Config {
         } else {
             DEFAULT_PACKET_COLLECTION_READ_LIMIT
         }
+    }
+
+    /// Blocks the block buffers of one dimension write per tick (`horizon-buffer-sections-per-tick` sections).
+    pub fn buffer_blocks_per_tick(&self) -> usize {
+        match usize::try_from(self.horizon_buffer_sections_per_tick) {
+            Ok(sections) if sections > 0 => sections.saturating_mul(4096),
+            _ => crate::horizon_axiom_core::setblock::host::DEFAULT_BUFFER_BLOCKS_PER_TICK,
+        }
+    }
+
+    /// The time block buffers of one dimension may write per tick (`horizon-buffer-millis-per-tick`), `None` for
+    /// no limit.
+    pub fn buffer_tick_time(&self) -> Option<std::time::Duration> {
+        let millis = match self.horizon_buffer_millis_per_tick {
+            0 => crate::horizon_axiom_core::setblock::host::DEFAULT_BUFFER_MILLIS_PER_TICK,
+            m if m < 0 => return None,
+            m => m as u64,
+        };
+        Some(std::time::Duration::from_millis(millis))
     }
 
     /// Chunk load distance for a player's world. Plot worlds are limited to 0 (Java `getMaxChunkLoadDistance`).
@@ -311,6 +347,21 @@ mod tests {
         assert!(!c.blueprint_sharing);
         assert_eq!(c.packet_collection_read_limit(), 1024);
         assert_eq!(c.default_dispatch_sends_per_second(), 1024);
+    }
+
+    #[test]
+    fn buffer_throughput_keys() {
+        let c = Config::default();
+        assert_eq!(c.buffer_blocks_per_tick(), 256 * 4096);
+        assert_eq!(c.buffer_tick_time(), Some(std::time::Duration::from_millis(15)));
+        let (c, _) = Config::from_original_yaml(
+            "horizon-buffer-sections-per-tick: 32\nhorizon-buffer-millis-per-tick: -1\n",
+        )
+        .unwrap();
+        assert_eq!(c.buffer_blocks_per_tick(), 32 * 4096);
+        assert_eq!(c.buffer_tick_time(), None);
+        let c = Config::from_toml("horizon-buffer-millis-per-tick = 8\n").unwrap();
+        assert_eq!(c.buffer_tick_time(), Some(std::time::Duration::from_millis(8)));
     }
 
     #[test]

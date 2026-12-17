@@ -5,15 +5,16 @@
 //! Block buffers are applied by [`SetBlockBufferOperation`], which spreads the work across ticks and loads far
 //! chunks asynchronously. Biome buffers are applied at once.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::horizon_axiom_core::buf::{Reader, Writer};
 use crate::horizon_axiom_core::buffer::{pack_pos, unpack_pos, BiomeBuffer, BlockBuffer, BufferError, CompressedBlockEntity, LongArrays};
+use crate::horizon_axiom_core::fast_hash::{fast_map, FastMap};
 
 use super::dispatch::SendBudget;
 use super::host::{BlockPos, ChunkLoadState, ColumnRun, SetBlockHost};
 use super::integration;
-use super::queue::{OperationQueue, PendingOperation};
+use super::queue::{OperationQueue, PendingOperation, TickBudget};
 use super::{
     can_modify_world, can_use_axiom, uuid_string, SetBlockConfig, SetBlockError, MAX_CHUNK_FUTURES, PERM_BUILD_SECTION,
     PERM_BUILD_NBT,
@@ -332,11 +333,12 @@ impl SetBlockBufferOperation {
     fn write_chunk_bulk(&mut self, host: &mut dyn SetBlockHost, dim: &str, sections: &[(i32, i32, i32)]) -> Option<usize> {
         let (min_section, max_section) = host.section_y_range(dim);
         let mut palette: Vec<u32> = Vec::new();
-        let mut index: HashMap<u32, u32> = HashMap::new();
+        let mut index: FastMap<u32, u32> = fast_map();
         let mut runs: Vec<ColumnRun> = Vec::new();
         // Positions whose buffer entry carries block entity data: (position, section key, offset, state).
         let mut with_data: Vec<(BlockPos, i64, i16, u32)> = Vec::new();
         let mut blocks = 0usize;
+        let empty = self.buffer.empty();
 
         for &(scx, scy, scz) in sections {
             if scy < min_section || scy > max_section {
@@ -347,24 +349,39 @@ impl SetBlockBufferOperation {
                 self.stats.denied_sections += 1;
                 continue;
             }
+            // The section's cells read straight from the buffer, not through a map lookup per block.
+            let Some(cells) = self.buffer.section(pack_pos(scx, scy, scz)) else { continue };
+            // Every cell inside the bounds is allowed (`All`, `AllInBox`): no box test per block.
+            let whole = checker.all_allowed();
             let b = checker.bounds();
             let (bx0, by0, bz0) = (scx * 16, scy * 16, scz * 16);
-            for z in b.min_z..=b.max_z {
-                for x in b.min_x..=b.max_x {
+            // (a checker's bounds lie inside the section; clamped so a cell index never leaves it)
+            let (x0, x1) = (b.min_x.max(0), b.max_x.min(15));
+            let (y0, y1) = (b.min_y.max(0), b.max_y.min(15));
+            let (z0, z1) = (b.min_z.max(0), b.max_z.min(15));
+            // The palette entry of the last state seen: runs of one state need no lookup.
+            let mut last: Option<(u32, u32)> = None;
+            for z in z0..=z1 {
+                for x in x0..=x1 {
                     let mut open: Option<ColumnRun> = None;
-                    for y in b.min_y..=b.max_y {
-                        let state = match self.buffer.get(bx0 + x, by0 + y, bz0 + z) {
-                            Some(state) if checker.allowed(x, y, z) => state,
+                    for y in y0..=y1 {
+                        let state = cells[((y << 8) | (z << 4) | x) as usize];
+                        if state == empty || !(whole || checker.allowed(x, y, z)) {
+                            runs.extend(open.take());
+                            continue;
+                        }
+                        blocks += 1;
+                        let block = match last {
+                            Some((seen, block)) if seen == state => block,
                             _ => {
-                                runs.extend(open.take());
-                                continue;
+                                let block = *index.entry(state).or_insert_with(|| {
+                                    palette.push(state);
+                                    (palette.len() - 1) as u32
+                                });
+                                last = Some((state, block));
+                                block
                             }
                         };
-                        blocks += 1;
-                        let block = *index.entry(state).or_insert_with(|| {
-                            palette.push(state);
-                            (palette.len() - 1) as u32
-                        });
                         match open.as_mut() {
                             Some(run) if run.block == block => run.height += 1,
                             _ => {
@@ -545,17 +562,21 @@ impl PendingOperation for SetBlockBufferOperation {
     }
 
     fn tick(&mut self, host: &mut dyn SetBlockHost, dim: &str) -> Result<(), SetBlockError> {
+        let mut budget = TickBudget::for_host(&*host);
+        self.tick_within(host, dim, &mut budget)
+    }
+
+    fn tick_within(&mut self, host: &mut dyn SetBlockHost, dim: &str, budget: &mut TickBudget) -> Result<(), SetBlockError> {
         if !self.pending.is_empty() {
             self.start_futures(host, dim);
         }
 
-        // Process in order. A chunk that is still loading stops this tick (Java `return`). Past the tick's block
-        // budget the rest waits for the next tick, so a big paste does not stop the server (Java writes it all at once).
-        let budget = host.buffer_blocks_per_tick().max(1);
-        let mut written = 0usize;
+        // Process in order. A chunk that is still loading stops this tick (Java `return`). Past the tick's budget
+        // (blocks and time, shared by the dimension's buffers) the rest waits for the next tick, so a big paste does
+        // not stop the server (Java writes it all at once).
         while let Some((cx, cz, fut, _)) = self.futures.front() {
             let (cx, cz, fut) = (*cx, *cz, *fut);
-            if written >= budget {
+            if !budget.may_write() {
                 return Ok(());
             }
             if fut == Fut::Loading {
@@ -586,7 +607,8 @@ impl PendingOperation for SetBlockBufferOperation {
 
             // A chunk that unloaded while queued is skipped. Java would hold the chunk object.
             if host.is_chunk_loaded(dim, cx, cz) {
-                written += self.write_chunk(host, dim, cx, cz, sections);
+                let visited = self.write_chunk(host, dim, cx, cz, sections);
+                budget.spend(visited);
             } else {
                 self.stats.chunks_skipped_unloaded += 1;
             }
@@ -765,6 +787,73 @@ mod tests {
         op.tick(&mut host, "d").unwrap();
         assert!(op.is_finished());
         assert_eq!(host.block_state("d", (47, 15, 15)), 5);
+    }
+
+    /// Tick guard: the buffers of one tick share the tick's budget. Before, every buffer had a budget of its own,
+    /// so any number of buffers arriving in one tick were all written in it.
+    #[test]
+    fn buffers_of_one_tick_share_its_budget() {
+        let mut host = FakeHost::new("d");
+        host.bulk = true;
+        host.blocks_per_tick = 4096; // one section a tick
+        let mut q = OperationQueue::new();
+        q.add(&mut host, "d", Box::new(SetBlockBufferOperation::new(1, columns(&[(0, 0)], 16, 5), false))).unwrap();
+        q.add(&mut host, "d", Box::new(SetBlockBufferOperation::new(1, columns(&[(1, 0)], 16, 6), false))).unwrap();
+        assert_eq!(host.block_state("d", (0, 0, 0)), 5);
+        assert_eq!(host.block_state("d", (16, 0, 0)), 0, "the second buffer waits for the next tick");
+        q.tick_dim(&mut host, "d"); // the end of this tick: its budget is spent
+        assert_eq!(host.block_state("d", (16, 0, 0)), 0);
+        q.tick_dim(&mut host, "d");
+        assert_eq!(host.block_state("d", (16, 15, 15)), 6);
+        assert!(q.is_empty());
+    }
+
+    /// Tick guard: past the time limit a tick writes no further chunk (the first chunk of a tick always goes).
+    #[test]
+    fn the_time_limit_ends_the_tick_after_a_chunk() {
+        let mut host = FakeHost::new("d");
+        host.bulk = true;
+        host.blocks_per_tick = usize::MAX;
+        host.tick_time = Some(std::time::Duration::ZERO);
+        let mut op = SetBlockBufferOperation::new(1, columns(&[(0, 0), (1, 0), (2, 0)], 1, 5), false);
+        op.tick(&mut host, "d").unwrap();
+        assert!(!op.is_finished());
+        assert_eq!(host.block_state("d", (0, 0, 0)), 5);
+        assert_eq!(host.block_state("d", (16, 0, 0)), 0);
+        op.tick(&mut host, "d").unwrap();
+        op.tick(&mut host, "d").unwrap();
+        assert!(op.is_finished());
+        assert_eq!(host.block_state("d", (32, 0, 0)), 5);
+    }
+
+    /// The bulk path reads the buffer's sections directly; a region checker with partial boxes still decides every
+    /// block as on the block-by-block path.
+    #[test]
+    fn bulk_and_block_by_block_agree_under_partial_region_boxes() {
+        use crate::horizon_axiom_core::setblock::permission::LocalBox;
+        let run = |bulk: bool| {
+            let mut host = FakeHost::new("d");
+            host.bulk = bulk;
+            host.region = SectionPermissionChecker::from_allowed_boxes(vec![
+                LocalBox::new(0, 0, 0, 7, 7, 7),
+                LocalBox::new(8, 8, 8, 15, 15, 15),
+            ]);
+            let mut b = BlockBuffer::new(EMPTY, 15);
+            for i in 0..4096 {
+                let (x, y, z) = (i % 16, (i / 16) % 16, i / 256);
+                b.set(x, y, z, [3, 3, 7, 0, 9][(x + 2 * y + 3 * z) as usize % 5]);
+            }
+            let mut op = SetBlockBufferOperation::new(1, b, false);
+            op.tick(&mut host, "d").unwrap();
+            assert!(op.is_finished());
+            let mut blocks: Vec<_> = host.blocks.into_iter().filter(|(_, s)| *s != 0).collect();
+            blocks.sort();
+            blocks
+        };
+        let bulk = run(true);
+        assert!(!bulk.is_empty());
+        assert!(bulk.iter().all(|((_, (x, y, z)), _)| (x < &8 && y < &8 && z < &8) || (x > &7 && y > &7 && z > &7)));
+        assert_eq!(bulk, run(false));
     }
 
     /// Bug: a chunk whose load never finished held the operation, and every later buffer of the dimension
