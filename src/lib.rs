@@ -2956,7 +2956,7 @@ impl BlueprintHost for AxiomHost<'_> {
         let protocol = self.host.game_protocol_version();
         self.host
             .protocol_name(protocol)
-            .map_or_else(|| "26.3".to_owned(), str::to_owned)
+            .map_or_else(|| "26.4.1".to_owned(), str::to_owned)
     }
     fn send_message(&mut self, player: u128, text: &str) {
         self.tell(player, text);
